@@ -1,0 +1,14 @@
+# Troubleshooting Guide
+
+| Symptom / Error | Likely Cause | Diagnostic Check | Resolution |
+| :--- | :--- | :--- | :--- |
+| **`400 VALIDATION_ERROR`: `Unsupported source`** | Client sent `web` / `mobile_app` instead of canonical enum. | Inspect `EventSource.java` | Use `web_client`, `mobile_client`, or `simulator` (`system_inferrer` rejected publicly). |
+| **`400 VALIDATION_ERROR`: `Invalid event envelope` on `event_id`** | `event_id` shorter than `evt_` + 8 chars or invalid chars. | Check regex `^evt_[a-zA-Z0-9_-]{8,64}$` | Generate IDs >= 12 chars matching regex. |
+| **`400 VALIDATION_ERROR` on money field** | Passed money as JSON string `"99.95"` or `> 2` decimal places / overflow (`1e7000`). | Check API request JSON payload | Pass JSON number (`99.95`, `<= 2` decimal places, fits `Decimal128`). |
+| **`413 PAYLOAD_TOO_LARGE`** | Request body (`Content-Length` or chunked) exceeds `2 MiB`. | Check `RequestBodySizeLimitFilter` | Split into smaller `/api/v1/events/batch` requests (`<= 500` events, `< 2 MiB`). |
+| **API fails startup with `api-key must be non-blank`** | `APP_SECURITY_API_KEY_ENABLED=true` with empty `APP_SECURITY_API_KEY`. | Check `.env` / compose env vars | Provide strong non-blank `APP_SECURITY_API_KEY` or disable explicitly in local dev. |
+| **`HotRedisSink` logs `CRITICAL: Redis OOM under noeviction`** | Redis hit `maxmemory` (`256mb`) with `noeviction` enabled. | `docker exec clickstream-redis redis-cli info memory` | Check TTL pruning, stale keys, or increase `maxmemory`; consumer deliberately withheld checkpoint commit to guarantee zero event loss. Run `cdc.rebuild_redis` if needed after freeing space. |
+| **Retention Gate halts (`gap_detected=true`)** | Missing `batch_seq`, `cluster_time` discontinuity, or corrupted Bronze SHA-256. | Inspect `retention_gate_state` and `bronze_archive_watermarks` | Re-run Cold Consumer / `cdc.oplog_backfill` for missing range before re-running `retention-gate`. |
+| **PySpark puts records in `data/lake/quarantine/`** | Malformed JSON line, unknown `event_type`, negative money, or `quantity < 1`. | `duckdb -c "SELECT quarantine_reason, COUNT(*) FROM 'data/lake/quarantine/**/*.parquet' GROUP BY 1"` | Fix producer payload or repair/re-archive valid rows. |
+| **`Hot CDC` consumer lags behind sustained `>500 events/s` burst** | Synchronous 1-event-per-`EVALSHA` Lua execution saturated at ~`343 events/s` in single process. | Check `cdc-hot-consumer` container CPU & checkpoint `updated_at` vs cluster time. | Allow consumer catchup window after bursts, or partition/batch Lua calls cleanly. |
+| **`docker stop` / `docker rm -f` fails with `permission denied` on Ubuntu** | Host runs both `snap.docker.dockerd` (`AppArmor enforce`) and `/usr/bin/dockerd`. | `systemctl status docker` & `snap services docker` | Use ephemeral `--rm` finite runs (`CDC_MAX_RUNTIME_SEC`) and HTTP `/actuator/shutdown` locally rather than force-killing containers across daemons. |

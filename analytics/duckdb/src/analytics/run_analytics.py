@@ -1,0 +1,76 @@
+"""CLI entrypoint for DuckDB OLAP summaries and Online/Offline Feature Parity verification."""
+
+import argparse
+import json
+import sys
+from typing import Optional
+
+from .config import AnalyticsConfig, parse_utc_as_of
+from .connection import create_duckdb_connection
+from .feature_parity import verify_feature_parity
+from .olap_queries import (
+    query_conversion_funnel_summary,
+    query_search_no_result_rate,
+    query_top_trending_products,
+    query_user_behavior_summary,
+)
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run DuckDB OLAP Analytics & Parity Verification")
+    parser.add_argument("--mode", choices=["summary", "parity", "all"], default="summary")
+    parser.add_argument("--as-of", default=None, help="Explicit ISO-8601 UTC timestamp")
+    parser.add_argument("--users", nargs="*", default=[], help="User IDs for exact feature parity verification")
+    parser.add_argument("--products", nargs="*", default=[], help="Product IDs for exact feature parity verification")
+    parser.add_argument("--api-base-url", default=None, help="Override Online Serving API base URL")
+    parser.add_argument("--limit", type=int, default=10, help="Top N limit for trending and summary tables")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    cfg = AnalyticsConfig.from_env(api_base_url=args.api_base_url, as_of_iso=args.as_of)
+    as_of_dt = parse_utc_as_of(cfg.as_of_iso)
+
+    conn = create_duckdb_connection(memory_limit=cfg.memory_limit, threads=cfg.threads)
+    output: dict[str, object] = {"as_of": as_of_dt.isoformat().replace("+00:00", "Z")}
+    exit_code = 0
+
+    try:
+        if args.mode in ("summary", "all"):
+            output["olap_summary"] = {
+                "top_trending_products": query_top_trending_products(
+                    conn, cfg.silver_events_dir, as_of_dt, limit=args.limit
+                ),
+                "conversion_funnel_daily": query_conversion_funnel_summary(conn, cfg.gold_funnel_dir),
+                "search_no_result_rate": query_search_no_result_rate(
+                    conn, cfg.silver_events_dir, limit=args.limit
+                ),
+                "user_behavior_summary": query_user_behavior_summary(
+                    conn, cfg.silver_events_dir, limit=args.limit
+                ),
+            }
+
+        if args.mode in ("parity", "all"):
+            parity_report = verify_feature_parity(
+                conn=conn,
+                silver_events_dir=cfg.silver_events_dir,
+                api_base_url=cfg.api_base_url,
+                user_ids=args.users,
+                product_ids=args.products,
+                as_of_dt=as_of_dt,
+                api_key=cfg.api_key,
+                trending_limit=args.limit,
+            )
+            output["feature_parity"] = parity_report
+            if not parity_report["exact_parity_passed"]:
+                exit_code = 2
+    finally:
+        conn.close()
+
+    print(json.dumps(output, indent=2))
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,5 @@
 server:
-  port: 8080
+  port: ${SERVER_PORT:8080}
   shutdown: graceful
 
 spring:
@@ -10,18 +10,49 @@ spring:
       enabled: true
   lifecycle:
     timeout-per-shutdown-phase: 20s
+  jackson:
+    deserialization:
+      use-big-decimal-for-floats: true
+      fail-on-unknown-properties: false
   data:
     mongodb:
-      uri: ${MONGO_URI:mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+      uri: ${MONGO_URI:mongodb://mongodb:27017/clickstream_db?replicaSet=rs0}
+    redis:
+      host: ${REDIS_HOST:redis}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+
+app:
+  security:
+    api-key-enabled: ${APP_SECURITY_API_KEY_ENABLED:false}
+    api-key: ${APP_SECURITY_API_KEY:}
+    api-key-header: X-API-Key
+  ingestion:
+    max-batch-size: 500
+    max-body-bytes: 2097152
+    max-future-skew-seconds: 300
+    connect-timeout-ms: 2000
+    socket-timeout-ms: 3000
+    server-selection-timeout-ms: 2000
+  redis:
+    key-prefix: ${REDIS_KEY_PREFIX:}
+    trending-cache-ttl-seconds: 10
+  abandon:
+    worker-enabled: ${APP_ABANDON_WORKER_ENABLED:false}
+    poll-interval-ms: 15000
+    lease-duration-ms: 60000
+    batch-size: 100
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: always
   health:
     mongo:
       enabled: true
+    redis:
+      enabled: ${APP_REDIS_ENABLED:false}

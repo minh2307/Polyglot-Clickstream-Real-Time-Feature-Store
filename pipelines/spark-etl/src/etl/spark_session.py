@@ -1,0 +1,33 @@
+"""SparkSession factory tuned for UTC correctness, dynamic partition overwrite, and bounded RAM."""
+
+from typing import Optional
+from pyspark.sql import SparkSession
+
+
+def create_spark_session(
+    app_name: str = "clickstream-spark-etl",
+    master: str = "local[4]",
+    driver_memory: str = "1280m",
+    shuffle_partitions: int = 8,
+    extra_conf: Optional[dict[str, str]] = None,
+) -> SparkSession:
+    """Builds a SparkSession with UTC timezone, dynamic partition overwrite, and constrained footprint."""
+    builder = (
+        SparkSession.builder.appName(app_name)
+        .master(master)
+        .config("spark.driver.memory", driver_memory)
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        .config("spark.sql.parquet.int96RebaseModeInWrite", "CORRECTED")
+        .config("spark.sql.parquet.datetimeRebaseModeInWrite", "CORRECTED")
+        .config("spark.sql.shuffle.partitions", str(shuffle_partitions))
+        .config("spark.default.parallelism", str(shuffle_partitions))
+        .config("spark.ui.enabled", "false")
+        .config("spark.sql.adaptive.enabled", "true")
+    )
+    if extra_conf:
+        for k, v in extra_conf.items():
+            builder = builder.config(k, v)
+    spark = builder.getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    return spark

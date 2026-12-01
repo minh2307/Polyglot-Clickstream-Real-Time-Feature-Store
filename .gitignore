@@ -35,3 +35,6 @@ Thumbs.db
 *.iml
 .vscode/
 *.swp
+
+# Local-only audit and acceptance reports
+docs/audit/

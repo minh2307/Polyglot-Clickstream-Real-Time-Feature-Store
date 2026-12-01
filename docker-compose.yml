@@ -2,7 +2,7 @@ services:
   mongodb:
     image: mongo:7
     container_name: clickstream-mongodb
-    profiles: ["phase1", "always-on"]
+    profiles: ["phase1", "phase2", "always-on", "maintenance"]
     command:
       - mongod
       - --replSet
@@ -32,7 +32,7 @@ services:
   mongo-init:
     image: mongo:7
     container_name: clickstream-mongo-init
-    profiles: ["phase1", "always-on"]
+    profiles: ["phase1", "phase2", "always-on", "maintenance"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -56,7 +56,7 @@ services:
       context: ./services/ingestion-serving-api
       dockerfile: Dockerfile
     container_name: clickstream-api
-    profiles: ["phase1", "always-on"]
+    profiles: ["phase1", "phase2", "always-on"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -64,9 +64,13 @@ services:
         condition: service_completed_successfully
     environment:
       SPRING_DATA_MONGODB_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: "6379"
+      APP_REDIS_ENABLED: ${APP_REDIS_ENABLED:-false}
+      APP_ABANDON_WORKER_ENABLED: ${APP_ABANDON_WORKER_ENABLED:-false}
       JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx512m -XX:+UseG1GC}
       APP_SECURITY_API_KEY_ENABLED: ${APP_SECURITY_API_KEY_ENABLED:-false}
-      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-local-dev-change-me}
+      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-}
     ports:
       - "127.0.0.1:${API_HOST_PORT:-8080}:8080"
     mem_limit: 768m
@@ -109,6 +113,165 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  cdc-cold-consumer:
+    build:
+      context: ./services/cdc-consumers
+      dockerfile: Dockerfile
+    container_name: clickstream-cdc-cold
+    profiles: ["phase2", "always-on"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+      BRONZE_DIR: /data/lake/bronze
+      COLD_BATCH_MAX_EVENTS: ${COLD_BATCH_MAX_EVENTS:-500}
+      COLD_FLUSH_INTERVAL_SEC: ${COLD_FLUSH_INTERVAL_SEC:-5.0}
+    volumes:
+      - ./data/lake:/data/lake
+    entrypoint: ["python", "-m", "cdc.cold_consumer"]
+    mem_limit: 256m
+    cpus: "1.0"
+    restart: unless-stopped
+    networks:
+      - clickstream-net
+
+  cdc-hot-consumer:
+    build:
+      context: ./services/cdc-consumers
+      dockerfile: Dockerfile
+    container_name: clickstream-cdc-hot
+    profiles: ["always-on"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: "6379"
+      ABANDON_TIMEOUT_SEC: ${ABANDON_TIMEOUT_SEC:-1800}
+      CHECKOUT_TIMEOUT_SEC: ${CHECKOUT_TIMEOUT_SEC:-900}
+    entrypoint: ["python", "-m", "cdc.hot_consumer"]
+    mem_limit: 256m
+    cpus: "1.0"
+    restart: unless-stopped
+    networks:
+      - clickstream-net
+
+  retention-gate:
+    build:
+      context: ./services/cdc-consumers
+      dockerfile: Dockerfile
+    profiles: ["maintenance"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+    volumes:
+      - ./data/lake:/data/lake:ro
+    entrypoint: ["python", "-m", "cdc.retention_gate"]
+    mem_limit: 256m
+    cpus: "1.0"
+    restart: "no"
+    networks:
+      - clickstream-net
+
+  spark-etl:
+    build:
+      context: ./pipelines/spark-etl
+      dockerfile: Dockerfile
+    image: polyglot-spark-etl:latest
+    container_name: clickstream-spark-etl
+    profiles: ["batch"]
+    environment:
+      LAKE_DIR: /data/lake
+      SPARK_MASTER: local[4]
+      SPARK_DRIVER_MEMORY: 1280m
+      SPARK_SHUFFLE_PARTITIONS: 8
+      LATE_EVENT_THRESHOLD_MS: 300000
+      INGEST_DATE: ${INGEST_DATE:-}
+      TARGET_DATE: ${TARGET_DATE:-}
+      AS_OF_TS: ${AS_OF_TS:-}
+    volumes:
+      - ./data/lake:/data/lake
+    mem_limit: 2048m
+    cpus: "4.0"
+    restart: "no"
+    networks:
+      - clickstream-net
+
+  duckdb-analytics:
+    build:
+      context: ./analytics/duckdb
+      dockerfile: Dockerfile
+    image: polyglot-duckdb-analytics:latest
+    container_name: clickstream-duckdb-analytics
+    profiles: ["analytics"]
+    environment:
+      LAKE_DIR: /data/lake
+      DUCKDB_MEMORY_LIMIT: 768MB
+      DUCKDB_THREADS: "4"
+      API_BASE_URL: http://ingestion-serving-api:8080
+      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-}
+      AS_OF_TS: ${AS_OF_TS:-}
+    volumes:
+      - ./data/lake:/data/lake:ro
+    mem_limit: 1024m
+    cpus: "2.0"
+    restart: "no"
+    networks:
+      - clickstream-net
+
+  simulator:
+    build:
+      context: ./tools/simulator
+      dockerfile: Dockerfile
+    image: polyglot-simulator:latest
+    container_name: clickstream-simulator
+    profiles: ["tools"]
+    environment:
+      API_BASE_URL: http://ingestion-serving-api:8080
+      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-}
+      SIM_SESSIONS: ${SIM_SESSIONS:-25}
+      SIM_USERS: ${SIM_USERS:-10}
+    mem_limit: 256m
+    cpus: "1.0"
+    restart: "no"
+    networks:
+      - clickstream-net
+
+  k6:
+    image: grafana/k6:latest
+    container_name: clickstream-k6
+    profiles: ["benchmark"]
+    environment:
+      API_BASE_URL: http://ingestion-serving-api:8080
+      API_KEY: ${APP_SECURITY_API_KEY:-}
+      VUS: ${K6_VUS:-8}
+      BATCH_VUS: ${K6_BATCH_VUS:-2}
+      DURATION: ${K6_DURATION:-20s}
+    volumes:
+      - ./benchmarks/k6:/scripts:ro
+    entrypoint: ["k6", "run", "/scripts/ingestion_and_serving.js"]
+    mem_limit: 256m
+    cpus: "1.0"
+    restart: "no"
+    networks:
+      - clickstream-net
 
 networks:
   clickstream-net:
