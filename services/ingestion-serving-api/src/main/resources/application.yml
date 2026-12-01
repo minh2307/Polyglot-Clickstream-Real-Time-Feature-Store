@@ -1,0 +1,27 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: ingestion-serving-api
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  data:
+    mongodb:
+      uri: ${MONGO_URI:mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+  health:
+    mongo:
+      enabled: true

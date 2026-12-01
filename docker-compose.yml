@@ -1,0 +1,120 @@
+services:
+  mongodb:
+    image: mongo:7
+    container_name: clickstream-mongodb
+    profiles: ["phase1", "always-on"]
+    command:
+      - mongod
+      - --replSet
+      - rs0
+      - --bind_ip_all
+      - --wiredTigerCacheSizeGB
+      - "0.5"
+      - --oplogSize
+      - "${MONGO_OPLOG_SIZE_MB:-256}"
+    ports:
+      - "127.0.0.1:${MONGO_HOST_PORT:-27017}:27017"
+    volumes:
+      - mongo_data:/data/db
+      - mongo_config:/data/configdb
+    mem_limit: 1024m
+    cpus: "2.0"
+    restart: unless-stopped
+    networks:
+      - clickstream-net
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ ping: 1 }).ok === 1 ? 0 : 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  mongo-init:
+    image: mongo:7
+    container_name: clickstream-mongo-init
+    profiles: ["phase1", "always-on"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      MONGO_HOST: mongodb
+      MONGO_PORT: "27017"
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+      PING_TIMEOUT_SEC: "30"
+      PRIMARY_TIMEOUT_SEC: "60"
+    volumes:
+      - ./infra/mongo:/scripts:ro
+    entrypoint: ["bash", "/scripts/init-rs.sh"]
+    mem_limit: 256m
+    cpus: "0.5"
+    restart: "no"
+    networks:
+      - clickstream-net
+
+  ingestion-serving-api:
+    build:
+      context: ./services/ingestion-serving-api
+      dockerfile: Dockerfile
+    container_name: clickstream-api
+    profiles: ["phase1", "always-on"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    environment:
+      SPRING_DATA_MONGODB_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000}
+      JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx512m -XX:+UseG1GC}
+      APP_SECURITY_API_KEY_ENABLED: ${APP_SECURITY_API_KEY_ENABLED:-false}
+      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-local-dev-change-me}
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8080}:8080"
+    mem_limit: 768m
+    cpus: "2.0"
+    restart: unless-stopped
+    networks:
+      - clickstream-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q '\"status\":\"UP\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 25s
+
+  redis:
+    image: redis:7-alpine
+    container_name: clickstream-redis
+    profiles: ["redis", "always-on"]
+    command:
+      - redis-server
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    mem_limit: 384m
+    cpus: "1.0"
+    restart: unless-stopped
+    networks:
+      - clickstream-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  clickstream-net:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  mongo_config:
+  redis_data:
