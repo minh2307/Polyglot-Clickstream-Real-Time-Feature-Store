@@ -48,3 +48,4 @@ benchmarks/raw/
 .verify_k6_lake/
 .chaos_tmp/
 .bench_tmp/
+.codex/
