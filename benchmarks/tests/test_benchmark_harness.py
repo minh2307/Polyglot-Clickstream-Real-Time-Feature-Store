@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collect_core import memory_bytes, memory_metrics, mock_record
+from collect_core import canonical_bronze, lake_replay_fixture, memory_bytes, memory_metrics, mock_record
 from compare_releases import ROLES, ROUTES, main, sha256
 
 
@@ -75,6 +75,27 @@ class BenchmarkTests(unittest.TestCase):
         report = self.markdown.read_text()
         for field in ("+15.00%", "+10.00%", "N/A (+0.10 đpt)", "SHA-256", "| PASS |"):
             self.assertIn(field, report)
+
+    def test_phase8_targets_and_zero_baseline_recovery(self):
+        labels = lake_replay_fixture("2026-12-03T13:42:00Z")
+        self.assertEqual(sum(item["eligible"] for item in labels), 10)
+        self.assertEqual(len({item["record"]["event_id"] for item in labels}), 12)
+        record = labels[0]["record"]
+        self.assertEqual(canonical_bronze([dict(record, _id="v1", _cdc_meta={"batch_seq": 5})], record["ingested_at"]),
+                         canonical_bronze([dict(record, _id="v2", _cdc_meta={"batch_seq": 6})], record["ingested_at"]))
+        for release in self.paths:
+            for run in self.runs(release):
+                candidate = release == "v2"
+                run["spark"].update(incremental_runtime_ms=80 if candidate else 100,
+                                    small_active_data_file_count=7 if candidate else 10,
+                                    active_data_bytes=95 if candidate else 100, eligible_replay_rows=10,
+                                    recovered_rows=9 if candidate else 0, recovery_rate=.9 if candidate else 0)
+        self.assertEqual(self.run_cli("--phase", "8"), 0)
+        self.assertIn("N/A (+90.00 đpt)", self.markdown.read_text())
+        self.runs()[0]["spark"].update(recovered_rows=8, recovery_rate=.8)
+        self.assertEqual(self.run_cli("--phase", "8"), 1)
+        self.runs()[0]["spark"].update(eligible_replay_rows=0, recovered_rows=0, recovery_rate=None)
+        self.assertEqual(self.run_cli("--phase", "8"), 2)
 
     def test_uses_median_and_does_not_relax_required_kpis(self):
         self.runs()[0]["k6"]["batch_ingest"].update(p95_ms=99, p99_ms=102)

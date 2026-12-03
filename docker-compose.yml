@@ -206,6 +206,7 @@ services:
       SPARK_DRIVER_MEMORY: 1280m
       SPARK_SHUFFLE_PARTITIONS: 8
       LATE_EVENT_THRESHOLD_MS: 300000
+      BRONZE_MONGO_URI: ${BRONZE_MONGO_URI:-${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0}}
       INGEST_DATE: ${INGEST_DATE:-}
       TARGET_DATE: ${TARGET_DATE:-}
       AS_OF_TS: ${AS_OF_TS:-}

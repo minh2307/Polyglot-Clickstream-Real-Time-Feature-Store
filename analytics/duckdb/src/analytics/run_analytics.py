@@ -7,6 +7,7 @@ from typing import Optional
 
 from .config import AnalyticsConfig, parse_utc_as_of
 from .connection import create_duckdb_connection
+from .iceberg import load_iceberg, published_tables
 from .feature_parity import verify_feature_parity
 from .olap_queries import (
     query_conversion_funnel_summary,
@@ -18,6 +19,7 @@ from .olap_queries import (
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run DuckDB OLAP Analytics & Parity Verification")
+    parser.add_argument("--storage", choices=("parquet", "iceberg"), default="parquet")
     parser.add_argument("--mode", choices=["summary", "parity", "all"], default="summary")
     parser.add_argument("--as-of", default=None, help="Explicit ISO-8601 UTC timestamp")
     parser.add_argument("--users", nargs="*", default=[], help="User IDs for exact feature parity verification")
@@ -37,24 +39,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     exit_code = 0
 
     try:
+        silver, funnel = cfg.silver_events_dir, cfg.gold_funnel_dir
+        if args.storage == "iceberg":
+            load_iceberg(conn)
+            tables = published_tables(cfg.lake_dir)
+            silver, funnel = tables["events"], tables["conversion_funnel_daily"]
         if args.mode in ("summary", "all"):
             output["olap_summary"] = {
                 "top_trending_products": query_top_trending_products(
-                    conn, cfg.silver_events_dir, as_of_dt, limit=args.limit
+                    conn, silver, as_of_dt, limit=args.limit
                 ),
-                "conversion_funnel_daily": query_conversion_funnel_summary(conn, cfg.gold_funnel_dir),
+                "conversion_funnel_daily": query_conversion_funnel_summary(conn, funnel),
                 "search_no_result_rate": query_search_no_result_rate(
-                    conn, cfg.silver_events_dir, limit=args.limit
+                    conn, silver, limit=args.limit
                 ),
                 "user_behavior_summary": query_user_behavior_summary(
-                    conn, cfg.silver_events_dir, limit=args.limit
+                    conn, silver, limit=args.limit
                 ),
             }
 
         if args.mode in ("parity", "all"):
             parity_report = verify_feature_parity(
                 conn=conn,
-                silver_events_dir=cfg.silver_events_dir,
+                silver_events_dir=silver,
                 api_base_url=cfg.api_base_url,
                 user_ids=args.users,
                 product_ids=args.products,

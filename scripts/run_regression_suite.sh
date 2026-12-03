@@ -14,9 +14,12 @@ if [ "$FREE_MB" -lt "$MIN_FREE_MB" ]; then
 fi
 
 MAVEN_LOG=$(mktemp)
+mkdir -p benchmarks/raw
+PHASE8_FIXTURE=$(mktemp -d "$(pwd)/benchmarks/raw/phase8-ci.XXXXXX")
 
 cleanup() {
   rm -f "$MAVEN_LOG"
+  rm -rf -- "$PHASE8_FIXTURE"
   "${compose[@]}" down --volumes --remove-orphans >/dev/null
 }
 trap cleanup EXIT
@@ -54,21 +57,27 @@ docker run --rm --network "$NET_NAME" \
   --entrypoint pytest polyglot-cdc-consumers:latest -v /app/tests/
 
 echo "=== [3/5] PySpark ETL (4+ tests) ==="
-docker run --rm --entrypoint pytest -m 2048m --cpus 4.0 \
-  -v "$(pwd)/pipelines/spark-etl:/app" -w /app \
-  polyglot-spark-etl:latest -v tests/
+docker run --rm --pull never --network none --entrypoint pytest -m 2048m --cpus 4.0 \
+  --user "$(id -u):$(id -g)" -e PHASE8_FIXTURE_LAKE=/data/lake \
+  -v "$PHASE8_FIXTURE:/data/lake" \
+  polyglot-spark-etl:latest -v -p no:cacheprovider tests/
 
 echo "=== [4/5] DuckDB Analytics & Parity (3+ tests) ==="
 docker run --rm --entrypoint pytest -m 512m \
   -v "$(pwd)/analytics/duckdb:/app" -w /app \
   polyglot-duckdb-analytics:latest -v tests/
 
+echo "=== Phase 8 Spark/DuckDB offline snapshot parity ==="
+docker run --rm --pull never --network none --entrypoint pytest -m 1024m --cpus 2.0 \
+  --user "$(id -u):$(id -g)" -v "$PHASE8_FIXTURE:/data/lake:ro" \
+  polyglot-duckdb-analytics:latest -v -p no:cacheprovider tests/phase8_snapshots.py
+
 echo "=== [5/5] Simulator (1+ tests) ==="
 docker run --rm --entrypoint pytest -m 256m \
   -v "$(pwd)/tools/simulator:/app" -w /app \
   polyglot-simulator:latest -v tests/
 
-echo "=== Phase 7 benchmark harness tests ==="
+echo "=== Benchmark harness tests ==="
 python3 -m unittest discover -s benchmarks/tests -v
 
 echo "=== ALL REGRESSION SUITES PASSED ==="

@@ -35,7 +35,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-maven-
 
-      - name: Prepare regression images
+      - name: Build regression images with pinned Iceberg runtimes
         run: |
           docker compose --env-file /dev/null -f benchmarks/compose.core.yml pull mongodb redis
           docker pull maven:3.9.9-eclipse-temurin-21-alpine
@@ -44,7 +44,7 @@ jobs:
           docker build -t polyglot-duckdb-analytics:latest analytics/duckdb
           docker build -t polyglot-simulator:latest tools/simulator
 
-      - name: Run Java, CDC, PySpark, DuckDB, Simulator and benchmark harness tests
+      - name: Run regression and offline Iceberg snapshot suites
         run: |
           mkdir -p "$HOME/.m2"
           # Share the runner cache with the named volume used by the regression script.

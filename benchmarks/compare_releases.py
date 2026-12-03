@@ -288,6 +288,10 @@ def compare(base, candidate, phase):
 
     checks = core("core")
     if phase >= 8:
+        eligible = [run["spark"]["eligible_replay_rows"] for run in base["core"]["runs"]]
+        candidate_eligible = [run["spark"]["eligible_replay_rows"] for run in candidate["core"]["runs"]]
+        require(eligible and all(count > 0 for count in eligible) and eligible == candidate_eligible,
+                "Phase 8 requires matched, nonempty labeled replay fixtures")
         for field, unit, target in (
                 ("incremental_runtime_ms", "ms", 20), ("small_active_data_file_count", "tệp", 30),
                 ("active_data_bytes", "MiB", 5), ("lake_file_count", "tệp", None), ("lake_total_bytes", "MiB", None)):

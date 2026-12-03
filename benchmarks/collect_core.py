@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -80,7 +80,39 @@ def disk(path, reserve_mib=0):
             f"Disk preflight for {path} requires {4608 + reserve_mib} MiB free")
 
 
-def fixture(directory, smoke):
+def lake_replay_fixture(anchor):
+    """Matched Bronze rows with eligibility labels independent of replay implementation."""
+    prior = (datetime.fromisoformat(anchor) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    return [
+        {"eligible": i < 10, "record": {
+            "event_id": f"evt_bench_replay_{i:02}", "schema_version": "1.0", "source": "simulator",
+            "event_type": "checkout_completed", "user_id": f"replay_user_{i}", "session_id": f"replay_session_{i}",
+            "event_timestamp": prior, "ingested_at": anchor,
+            "payload": {"order_id": f"replay_order_{i}", "item_count": 1, "currency": "USD",
+                        "total_amount": "12,34" if i < 10 else "1,234",
+                        "items": [{"product_id": "replay_product", "quantity": 1, "unit_price": "12.34"}]},
+        }}
+        for i in range(12)
+    ]
+
+
+def bronze_index(lake):
+    files = sorted(path for path in (lake / "bronze").glob("ingest_date=*/*.jsonl") if path.stat().st_size)
+    return [
+        dict(batch_seq=i, prev_batch_seq=i - 1, archive_status="COMMITTED", sha256=sha256(path),
+             ingest_date=path.parent.name.removeprefix("ingest_date="), file_path=str(path.relative_to(lake / "bronze")),
+             event_count=len(path.read_bytes().splitlines()))
+        for i, path in enumerate(files, 1)
+    ]
+
+
+def canonical_bronze(records, anchor):
+    fields = ("event_id", "schema_version", "event_type", "source", "user_id", "session_id",
+              "event_timestamp", "payload", "context")
+    return [dict({key: event[key] for key in fields if key in event}, ingested_at=anchor) for event in records]
+
+
+def fixture(directory, smoke, phase=7):
     corpus, metadata = directory / "events.jsonl", directory / "events.manifest.json"
     manifest = json.loads(metadata.read_bytes())
     require(utc(manifest["base_time"]) and sha256(corpus) == manifest["dataset_sha256"],
@@ -135,6 +167,8 @@ def fixture(directory, smoke):
                    "dirty_bronze_rows": len(dirty), "exact_parity": True, "corpus_duplicate_rows": len(duplicate)},
         "fixture_manifest_sha256": sha256(metadata),
     }
+    if phase == 8:
+        plan["lake_replay"] = lake_replay_fixture(anchor)
     workload = {key: manifest[key] for key in ("seed", "events", "dirty_rate", "late_rate", "base_time", "dataset_sha256")}
     sys.path.insert(0, str(ROOT / "tools/simulator/src"))
     from simulator.generator import CATALOG, SEARCH_TERMS
@@ -156,7 +190,7 @@ def source_snapshot(release, directory):
         archive = subprocess.check_output(("git", "archive", REFS[release], *paths), cwd=ROOT)
         subprocess.run(("tar", "-xf", "-", "-C", directory), input=archive, check=True)
     else:
-        for path in paths:
+        for path in (*paths, "pipelines/spark-etl/contracts"):
             shutil.copytree(ROOT / path, directory / path,
                             ignore=shutil.ignore_patterns("target", "__pycache__", ".pytest_cache", ".git"))
     return digest({str(file.relative_to(directory)): sha256(file)
@@ -205,10 +239,12 @@ def metrics_from_k6(raw, deliveries, wall, artifact):
 
 
 class Collection:
-    def __init__(self, source, scratch, evidence, output, release, images, smoke):
+    def __init__(self, source, scratch, evidence, output, release, images, smoke, phase=7):
         self.source, self.scratch, self.evidence, self.output = source, scratch, evidence, output
         self.release, self.images, self.smoke = release, images, smoke
-        self.project = f"phase7-{uuid.uuid4().hex[:12]}"
+        self.phase = phase
+        self.iceberg = phase == 8 and release == "v2"
+        self.project = f"phase{phase}-{uuid.uuid4().hex[:12]}"
         self.db = self.project.replace("-", "_")
         self.network = f"{self.project}_default"
         self.lake = evidence / "lake-scratch"
@@ -322,13 +358,20 @@ class Collection:
         options = ("-e", "SPARK_DRIVER_MEMORY=1280m", "-e", "SPARK_MASTER=local[4]",
                    "-e", "SPARK_SHUFFLE_PARTITIONS=8") if spark else ("-e", "DUCKDB_MEMORY_LIMIT=768MB",
                                                                      "-e", "DUCKDB_THREADS=4")
+        if self.iceberg:
+            args = ("--storage", "iceberg", *args)
+            if spark and not ({"compact", "dlq-replay"} & set(args)):
+                args = (*args, "--archive-index", "/data/lake/bronze-index.json")
+        if spark and self.release == "v2":
+            options += ("-v", f"{self.source / package / 'contracts'}:/app/contracts:ro")
+        disk("/")
         start = time.monotonic_ns()
         name = f"{self.project}-{kind}"
         self.one_shot.add(name)
         result = shell("docker", "run", "--rm", "--name", name, "--pull=never", "--network", self.network,
                        "--memory", f"{ram}m", "--cpus", str(cpu), "--user", f"{os.getuid()}:{os.getgid()}",
-                       "-e", "PYTHONPATH=/bench-src", "-v", f"{self.source / package / 'src'}:/bench-src:ro",
-                       "-v", lake, *options, image, *args, timeout=210, ok=(0, 2) if not spark else (0,))
+                       "-v", f"{self.source / package / 'src'}:/app/src:ro",
+                       "-v", lake, *options, image, *args, timeout=300, ok=(0, 2) if not spark else (0,))
         elapsed = (time.monotonic_ns() - start) / 1_000_000
         with (self.evidence / f"{kind}.log").open("a") as stream:
             stream.write(result.stderr)
@@ -414,32 +457,62 @@ class Collection:
         # the measured and dirty increment using a second partition that excludes warm-up rows.
         self.call("stop", *ROLES)
         archive = self.lake / "bronze"
-        archive.rename(self.lake / "bronze-cdc-raw")
-        warm_part = archive / f"ingest_date={anchor[:10]}"
+        archive.rename((self.evidence if self.phase == 8 else self.lake) / "bronze-cdc-raw")
+        warm_day = ((datetime.fromisoformat(anchor) - timedelta(days=1)).date().isoformat()
+                    if self.phase == 8 else anchor[:10])
+        warm_part = archive / f"ingest_date={warm_day}"
         warm_part.mkdir(parents=True)
-        (warm_part / "warm.jsonl").write_bytes(b"".join(encoded(bronze[id]) for id in sorted(warm_ids)))
+        warm_batch = [bronze[id] for id in sorted(warm_ids)]
+        clean = [bronze[id] for id in sorted(accepted & bronze.keys())]
+        if self.phase == 8:
+            # Keep live CDC timestamps in raw evidence and use a shared anchor for paired lake inputs.
+            warm_batch = canonical_bronze(warm_batch, anchor)
+            clean = canonical_bronze(clean, anchor)
+        (warm_part / "warm.jsonl").write_bytes(b"".join(map(encoded, warm_batch)))
+        if self.iceberg:
+            write(self.lake / "bronze-index.json", bronze_index(self.lake))
         initial, _ = self.etl("spark", "--step", "all", "--as-of", anchor)
         self.artifact(write(self.evidence / "spark-initial.json", initial))
-        (warm_part / "warm.jsonl").unlink()
-        clean = [bronze[id] for id in sorted(accepted & bronze.keys())]
+        # Iceberg checkpoints an immutable archive. Preserve warm Bronze on both Phase 8 sides
+        # and select the increment below with a distinct, matched ingest partition.
+        if self.phase == 8:
+            warm_part = archive / f"ingest_date={anchor[:10]}"
+            warm_part.mkdir()
+        else:
+            (warm_part / "warm.jsonl").unlink()
         (warm_part / "measured.jsonl").write_bytes(b"".join(encoded(event) for event in clean))
         (warm_part / "dirty.jsonl").write_bytes(b"".join(encoded(dict(event, ingested_at=anchor)) for event in dirty))
+        labeled = plan.get("lake_replay", [])
+        if labeled:
+            (warm_part / "replay.jsonl").write_bytes(b"".join(encoded(item["record"]) for item in labeled))
+            write(self.evidence / "bronze-inputs.json", bronze_index(self.lake))
+        if self.iceberg:
+            write(self.lake / "bronze-index.json", bronze_index(self.lake))
         summary, runtime = self.etl("spark", "--step", "all", "--as-of", anchor, "--ingest-date", anchor[:10])
+        write(self.evidence / "spark-incremental.json", summary)
+        if self.iceberg:
+            shutil.copyfile(self.lake / "iceberg/dq-report.json", self.evidence / "dq-report.json")
+            compaction, _ = self.etl("spark", "compact")
+            summary["compaction"] = compaction
         files = [p for p in self.lake.rglob("*") if p.is_file()]
         active = [p.stat().st_size for layer in ("silver", "gold") for p in (self.lake / layer).rglob("*.parquet")]
         b2s, s2g = summary["bronze_to_silver"], summary["silver_to_gold"]
         spark = {key: b2s[key] for key in ("input_files", "raw_rows", "quarantined_rows")}
         spark["valid_rows_deduped"] = b2s["valid_rows_deduped"] - initial["bronze_to_silver"]["valid_rows_deduped"]
-        require(spark["valid_rows_deduped"] == len(clean) and b2s["quarantined_rows"] == len(dirty),
-                "Spark valid and quarantined counts do not reconcile with the measured increment")
+        require(spark["valid_rows_deduped"] == len(clean) and b2s["quarantined_rows"] == len(dirty) + len(labeled),
+                f"Spark counts do not reconcile: valid {spark['valid_rows_deduped']}/{len(clean)}, "
+                f"quarantined {b2s['quarantined_rows']}/{len(dirty) + len(labeled)}")
         spark.update({key: s2g[key] for key in ("funnel_rows", "user_feature_rows", "product_feature_rows")})
         spark.update(step="all", incremental_runtime_ms=runtime,
                      duplicate_rows=b2s["raw_rows"] - b2s["quarantined_rows"] - spark["valid_rows_deduped"],
                      lake_file_count=len(files), lake_total_bytes=sum(p.stat().st_size for p in files),
                      active_data_file_count=len(active), active_data_bytes=sum(active),
                      small_active_data_file_count=sum(size < 16 * MIB for size in active),
-                     eligible_replay_rows=0, recovered_rows=0, recovery_rate=None,
-                     summary=self.artifact(write(self.evidence / "spark.json", summary)))
+                     eligible_replay_rows=sum(item["eligible"] for item in labeled), recovered_rows=0,
+                     recovery_rate=0.0 if labeled else None)
+        if self.iceberg:
+            for key in ("active_data_file_count", "active_data_bytes", "small_active_data_file_count"):
+                spark[key] = compaction["iceberg"][key]
 
         self.call("start", "--wait", "mongodb", "redis")
         self.call("start", "ingestion-serving-api")
@@ -448,6 +521,28 @@ class Collection:
         wait_for(ready, 55, "API after Spark")
         full, _ = self.etl("duckdb", "--mode", "all", "--as-of", anchor, "--users", *plan["users"],
                            "--products", *plan["products"], "--limit", str(min(50, max(10, len(plan["products"])))))
+        if self.iceberg:
+            self.call("stop", "ingestion-serving-api", "mongodb", "redis")
+            replay, _ = self.etl("spark", "dlq-replay", "--contract-version", "1.0",
+                                 "--limit", str(len(dirty) + len(labeled)), "--as-of", anchor, "--execute")
+            write(self.evidence / "lake-replay.json", replay)
+            expected = {item["record"]["event_id"] for item in labeled if item["eligible"]}
+            recovered = {item["event_id"] for item in replay["items"] if item["outcome"] == "RECOVERED"}
+            require(replay["eligible_replay_rows"] == len(expected) and recovered <= expected
+                    and len(recovered) == replay["recovered_rows"], "Unexpected or duplicate Phase 8 replay IDs")
+            after, _ = self.etl("duckdb", "--mode", "summary", "--as-of", anchor)
+            replay_day = labeled[0]["record"]["event_timestamp"][:10]
+            replay_funnel = [day for day in after["olap_summary"]["conversion_funnel_daily"] if day["event_date"] == replay_day]
+            require(len(replay_funnel) == 1 and replay_funnel[0]["total_cycles"] == len(recovered)
+                    and Decimal(replay_funnel[0]["total_order_revenue"]) == Decimal("12.34") * len(recovered),
+                    "Replay revenue or cycle count does not reconcile")
+            summary["replay"] = replay
+            summary["replay_funnel"] = replay_funnel
+            spark["recovered_rows"] = len(recovered)
+            spark["recovery_rate"] = len(recovered) / len(expected)
+        spark["summary"] = self.artifact(write(self.evidence / "spark.json", summary))
+        if self.phase == 8:
+            write(self.evidence / "cutover.json", full["olap_summary"])
         search = full["olap_summary"]["search_no_result_rate"]
         parity = full["feature_parity"]
         by_product = {item["product_id"]: item for item in parity["trending_comparison"]["items"]}
@@ -520,6 +615,7 @@ def main(argv=None):
     parser.add_argument("--suite", choices=["core"], required=True)
     parser.add_argument("--fixture", type=Path, required=True, help="Directory with events.jsonl and events.manifest.json")
     parser.add_argument("--out", type=Path, required=True, help="JSON file, or directory for --release paired")
+    parser.add_argument("--phase", type=int, choices=(7, 8), default=7)
     parser.add_argument("--runs", type=int, default=3, help="Number of runs per release (minimum 3)")
     parser.add_argument("--smoke", action="store_true", help="Write deterministic schema-only evidence without Docker")
     args = parser.parse_args(argv)
@@ -529,7 +625,7 @@ def main(argv=None):
     paths = {r: directory / f"{r}.json" if len(releases) == 2 else output for r in releases}
     try:
         require(args.smoke or args.runs >= 3, "Measured baselines require at least three runs per release")
-        plan, workload, dirty = fixture(args.fixture.resolve(), args.smoke)
+        plan, workload, dirty = fixture(args.fixture.resolve(), args.smoke, args.phase)
         require(not any(path in {args.fixture.resolve() / "events.jsonl", args.fixture.resolve() / "events.manifest.json"}
                         for path in paths.values()), "Output overlaps the fixture")
         refs = {key: shell("git", "rev-parse", f"{REFS[key]}^{{commit}}").stdout.strip() for key in releases}
@@ -554,7 +650,8 @@ def main(argv=None):
             return 0
         require(abs(epoch_ms(now()) - epoch_ms(plan["anchor"])) < 20 * 60 * 1000,
                 "Live benchmark fixture anchor must be within the current 20-minute window")
-        disk("/", 1800)
+        # A compact matched Phase 8 fixture uses prebuilt images and one isolated stack at a time.
+        disk("/", 1650 if args.phase == 8 and workload["events"] <= 1500 else 1800)
         disk(directory, 600)
         docker_version = shell("docker", "version", "--format", "{{.Server.Version}}", timeout=15).stdout.strip()
         images = {role: shell("docker", "image", "inspect", "--format", "{{.Id}}", image, timeout=15).stdout.strip()
@@ -620,12 +717,18 @@ def main(argv=None):
                     disk("/", 900)
                     evidence = rawdir / f"{release}-{index}"
                     evidence.mkdir()
-                    collectors = Collection(temp / release, temp, evidence, paths[release], release, images, False)
+                    collectors = Collection(temp / release, temp, evidence, paths[release], release, images, False, args.phase)
                     try:
                         run = collectors.run(index, plan, dirty, provenance[release])
                         results[release]["suites"][0]["runs"].append(run)
                     finally:
                         collectors.close()
+                if args.phase == 8 and len(releases) == 2:
+                    inputs = [sha256(rawdir / f"{release}-{index}" / "bronze-inputs.json") for release in releases]
+                    require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
+                    reports = [json.loads((rawdir / f"{release}-{index}" / "cutover.json").read_bytes())
+                               for release in releases]
+                    require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
             for release in releases:
                 validate(results[release], "Baseline", "root", directory, True)
             for release in releases:

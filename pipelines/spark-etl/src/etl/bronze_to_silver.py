@@ -217,6 +217,60 @@ def _deduplicate_silver(df: DataFrame) -> DataFrame:
     )
 
 
+def normalize_silver(raw_df: DataFrame, late_threshold_ms: int, *provenance: str) -> DataFrame:
+    p = F.col("doc.payload")
+    ctx = F.col("doc.context")
+    et = F.col("doc.event_type")
+    event_ts = F.to_timestamp(F.col("doc.event_timestamp"))
+    ingested_ts = F.to_timestamp(F.col("doc.ingested_at"))
+    normalized_items = F.coalesce(p.getField("items"), p.getField("abandoned_items"))
+    return raw_df.select(
+        F.trim(F.col("doc.event_id")).alias("event_id"),
+        F.coalesce(F.col("doc.schema_version"), F.lit("1.0")).alias("schema_version"),
+        et.alias("event_type"),
+        F.coalesce(F.col("doc.source"), F.lit("unknown")).alias("source"),
+        F.trim(F.col("doc.user_id")).alias("user_id"),
+        F.trim(F.col("doc.session_id")).alias("session_id"),
+        event_ts.alias("event_timestamp"),
+        ingested_ts.alias("ingested_at"),
+        F.to_date(F.col("ingest_date_str")).alias("ingest_date"),
+        (
+            (F.unix_micros(ingested_ts) / F.lit(1000)).cast("bigint")
+            - (F.unix_micros(event_ts) / F.lit(1000)).cast("bigint")
+        ).alias("ingestion_lag_ms"),
+        F.lit(False).alias("is_late_event"),
+        p.getField("product_id").alias("product_id"),
+        p.getField("category").alias("category"),
+        p.getField("brand").alias("brand"),
+        p.getField("referrer_product_id").alias("referrer_product_id"),
+        _cast_money(p.getField("price")).alias("price"),
+        _cast_money(p.getField("unit_price")).alias("unit_price"),
+        _cast_int(p.getField("quantity")).alias("quantity"),
+        _cast_money(p.getField("cart_value")).alias("cart_value"),
+        _cast_money(p.getField("total_amount")).alias("total_amount"),
+        _cast_int(p.getField("item_count")).alias("item_count"),
+        p.getField("currency").alias("currency"),
+        p.getField("order_id").alias("order_id"),
+        p.getField("payment_method").alias("payment_method"),
+        F.nullif(F.trim(F.lower(p.getField("keyword"))), F.lit("")).alias("search_keyword"),
+        _cast_int(p.getField("result_count")).alias("result_count"),
+        p.getField("sort_by").alias("sort_by"),
+        F.when(p.getField("filters").isNotNull(), F.to_json(p.getField("filters"))).alias("filters_json"),
+        F.when(normalized_items.isNotNull(), F.to_json(normalized_items)).alias("items_json"),
+        _cast_bigint(p.getField("idle_duration_sec")).alias("idle_duration_sec"),
+        _cast_int(p.getField("cart_cycle")).alias("cart_cycle"),
+        p.getField("abandon_reason").alias("abandon_reason"),
+        ctx.getField("device").getField("type").alias("device_type"),
+        ctx.getField("device").getField("os").alias("device_os"),
+        ctx.getField("utm").getField("source").alias("utm_source"),
+        ctx.getField("utm").getField("campaign").alias("utm_campaign"),
+        ctx.getField("page_path").alias("page_path"),
+        F.to_date(event_ts).alias("event_date"),
+        *provenance,
+    ).withColumn("is_late_event", F.col("ingestion_lag_ms") > F.lit(late_threshold_ms))
+
+
+
 def run_bronze_to_silver(spark: SparkSession, config: EtlConfig) -> BronzeToSilverResult:
     """Reads Bronze JSONL files, routes DQ failures to Quarantine, deduplicates, and writes Silver Parquet."""
     bronze_files = _discover_bronze_files(config.bronze_dir, config.ingest_date)
@@ -246,7 +300,6 @@ def run_bronze_to_silver(spark: SparkSession, config: EtlConfig) -> BronzeToSilv
         return BronzeToSilverResult(len(bronze_files), 0, 0, 0, [])
 
     p = F.col("doc.payload")
-    ctx = F.col("doc.context")
     et = F.col("doc.event_type")
     event_ts = F.to_timestamp(F.col("doc.event_timestamp"))
     ingested_ts = F.to_timestamp(F.col("doc.ingested_at"))
@@ -345,50 +398,7 @@ def run_bronze_to_silver(spark: SparkSession, config: EtlConfig) -> BronzeToSilv
         ).repartition("ingest_date")
         quarantine_out.write.mode("overwrite").partitionBy("ingest_date").parquet(str(config.quarantine_dir))
 
-    normalized_items = F.coalesce(p.getField("items"), p.getField("abandoned_items"))
-    silver_new = valid_raw_df.select(
-        F.trim(F.col("doc.event_id")).alias("event_id"),
-        F.coalesce(F.col("doc.schema_version"), F.lit("1.0")).alias("schema_version"),
-        et.alias("event_type"),
-        F.coalesce(F.col("doc.source"), F.lit("unknown")).alias("source"),
-        F.trim(F.col("doc.user_id")).alias("user_id"),
-        F.trim(F.col("doc.session_id")).alias("session_id"),
-        event_ts.alias("event_timestamp"),
-        ingested_ts.alias("ingested_at"),
-        F.to_date(F.col("ingest_date_str")).alias("ingest_date"),
-        (
-            (F.unix_micros(ingested_ts) / F.lit(1000)).cast("bigint")
-            - (F.unix_micros(event_ts) / F.lit(1000)).cast("bigint")
-        ).alias("ingestion_lag_ms"),
-        F.lit(False).alias("is_late_event"),
-        p.getField("product_id").alias("product_id"),
-        p.getField("category").alias("category"),
-        p.getField("brand").alias("brand"),
-        p.getField("referrer_product_id").alias("referrer_product_id"),
-        _cast_money(p.getField("price")).alias("price"),
-        _cast_money(p.getField("unit_price")).alias("unit_price"),
-        _cast_int(p.getField("quantity")).alias("quantity"),
-        _cast_money(p.getField("cart_value")).alias("cart_value"),
-        _cast_money(p.getField("total_amount")).alias("total_amount"),
-        _cast_int(p.getField("item_count")).alias("item_count"),
-        p.getField("currency").alias("currency"),
-        p.getField("order_id").alias("order_id"),
-        p.getField("payment_method").alias("payment_method"),
-        F.nullif(F.trim(F.lower(p.getField("keyword"))), F.lit("")).alias("search_keyword"),
-        _cast_int(p.getField("result_count")).alias("result_count"),
-        p.getField("sort_by").alias("sort_by"),
-        F.when(p.getField("filters").isNotNull(), F.to_json(p.getField("filters"))).alias("filters_json"),
-        F.when(normalized_items.isNotNull(), F.to_json(normalized_items)).alias("items_json"),
-        _cast_bigint(p.getField("idle_duration_sec")).alias("idle_duration_sec"),
-        _cast_int(p.getField("cart_cycle")).alias("cart_cycle"),
-        p.getField("abandon_reason").alias("abandon_reason"),
-        ctx.getField("device").getField("type").alias("device_type"),
-        ctx.getField("device").getField("os").alias("device_os"),
-        ctx.getField("utm").getField("source").alias("utm_source"),
-        ctx.getField("utm").getField("campaign").alias("utm_campaign"),
-        ctx.getField("page_path").alias("page_path"),
-        F.to_date(event_ts).alias("event_date"),
-    ).withColumn("is_late_event", F.col("ingestion_lag_ms") > F.lit(config.late_threshold_ms))
+    silver_new = normalize_silver(valid_raw_df, config.late_threshold_ms)
 
     dedup_new = _deduplicate_silver(silver_new)
     affected_dates = sorted(

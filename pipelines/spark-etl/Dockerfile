@@ -13,14 +13,20 @@ RUN groupadd -g 1000 appgroup && useradd -u 1000 -g 1000 -m appuser \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir pymongo==4.10.1
+
+ADD --checksum=sha256:70f9471870b2d456167d703c829f098a446b86bb1379eee338c0efa03a341026 https://repo.maven.apache.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.10.0/iceberg-spark-runtime-3.5_2.12-1.10.0.jar /opt/iceberg/iceberg-spark-runtime-1.10.0.jar
+RUN chmod 644 /opt/iceberg/iceberg-spark-runtime-1.10.0.jar
 
 COPY src ./src
+COPY contracts ./contracts
 COPY tests ./tests
 
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 ENV PYTHONPATH=/app/src
 ENV PYTHONUNBUFFERED=1
 ENV SPARK_LOCAL_IP=127.0.0.1
+ENV ICEBERG_RUNTIME_JAR=/opt/iceberg/iceberg-spark-runtime-1.10.0.jar
 
 USER appuser
 ENTRYPOINT ["python", "-m", "etl.run_pipeline"]
