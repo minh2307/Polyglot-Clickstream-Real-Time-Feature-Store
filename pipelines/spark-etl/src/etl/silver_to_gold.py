@@ -146,14 +146,27 @@ def build_conversion_funnel_daily(
             F.count("*").alias("event_count"),
         )
         .withColumn("reached_view", F.col("first_view_ts").isNotNull())
-        .withColumn("reached_add_to_cart", F.col("first_add_to_cart_ts").isNotNull())
+        .withColumn(
+            "reached_add_to_cart",
+            F.col("first_add_to_cart_ts").isNotNull()
+            & (F.col("first_view_ts").isNull() | (F.col("first_add_to_cart_ts") >= F.col("first_view_ts"))),
+        )
         .withColumn(
             "reached_checkout_started",
-            F.col("first_checkout_started_ts").isNotNull()
-            & F.col("first_add_to_cart_ts").isNotNull()
+            F.col("reached_add_to_cart")
+            & F.col("first_checkout_started_ts").isNotNull()
             & (F.col("first_checkout_started_ts") >= F.col("first_add_to_cart_ts")),
         )
-        .withColumn("reached_checkout_completed", F.col("checkout_completed_ts").isNotNull())
+        .withColumn(
+            "reached_checkout_completed",
+            F.col("reached_checkout_started")
+            & F.col("checkout_completed_ts").isNotNull()
+            & (F.col("checkout_completed_ts") >= F.col("first_checkout_started_ts"))
+            & (
+                (F.unix_millis(F.col("checkout_completed_ts")) - F.unix_millis(F.col("first_checkout_started_ts")))
+                <= F.lit(86_400_000)
+            ),
+        )
         # Prioritize checkout_completed if both checkout_completed and cart_abandon exist on same cycle.
         .withColumn(
             "is_abandoned",

@@ -463,3 +463,202 @@ def test_dq_invalid_items_empty_lake_and_trending_dedup(tmp_path: Path, spark) -
     assert prod_z.purchase_units_24h == 3
     assert prod_z.revenue_24h == Decimal("25.00")
 
+
+def test_gold_funnel_enforces_view_order_and_24h_checkout_window(tmp_path: Path, spark) -> None:
+    lake = tmp_path / "lake_funnel_rules"
+    records = [
+        # 1) Invalid order: add_to_cart BEFORE product_view -> reached_add_to_cart=False, reached_checkout_started=False
+        {
+            "event_id": "evt_ord_add",
+            "schema_version": "1.0",
+            "event_type": "add_to_cart",
+            "source": "web",
+            "user_id": "u_ord",
+            "session_id": "sess_add_before_view",
+            "event_timestamp": "2026-12-01T10:00:00Z",
+            "ingested_at": "2026-12-01T10:00:01Z",
+            "payload": {"product_id": "p1", "quantity": 1, "unit_price": "10.00"},
+        },
+        {
+            "event_id": "evt_ord_view",
+            "schema_version": "1.0",
+            "event_type": "product_view",
+            "source": "web",
+            "user_id": "u_ord",
+            "session_id": "sess_add_before_view",
+            "event_timestamp": "2026-12-01T10:05:00Z",
+            "ingested_at": "2026-12-01T10:05:01Z",
+            "payload": {"product_id": "p1", "category": "tech", "price": "10.00"},
+        },
+        {
+            "event_id": "evt_ord_chk",
+            "schema_version": "1.0",
+            "event_type": "checkout_started",
+            "source": "web",
+            "user_id": "u_ord",
+            "session_id": "sess_add_before_view",
+            "event_timestamp": "2026-12-01T10:10:00Z",
+            "ingested_at": "2026-12-01T10:10:01Z",
+            "payload": {
+                "cart_value": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+        # 2) Invalid 24h window: checkout_completed is 24h + 1s after checkout_started -> reached_checkout_completed=False
+        {
+            "event_id": "evt_24o_add",
+            "schema_version": "1.0",
+            "event_type": "add_to_cart",
+            "source": "web",
+            "user_id": "u_24o",
+            "session_id": "sess_late_24h_over",
+            "event_timestamp": "2026-12-01T10:00:00Z",
+            "ingested_at": "2026-12-01T10:00:01Z",
+            "payload": {"product_id": "p1", "quantity": 1, "unit_price": "10.00"},
+        },
+        {
+            "event_id": "evt_24o_start",
+            "schema_version": "1.0",
+            "event_type": "checkout_started",
+            "source": "web",
+            "user_id": "u_24o",
+            "session_id": "sess_late_24h_over",
+            "event_timestamp": "2026-12-01T10:05:00Z",
+            "ingested_at": "2026-12-01T10:05:01Z",
+            "payload": {
+                "cart_value": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+        {
+            "event_id": "evt_24o_done",
+            "schema_version": "1.0",
+            "event_type": "checkout_completed",
+            "source": "web",
+            "user_id": "u_24o",
+            "session_id": "sess_late_24h_over",
+            "event_timestamp": "2026-12-02T10:05:01Z",
+            "ingested_at": "2026-12-02T10:05:02Z",
+            "payload": {
+                "order_id": "ord_24o",
+                "total_amount": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+        # 3) Valid exact 24h boundary -> reached_checkout_completed=True
+        {
+            "event_id": "evt_24e_add",
+            "schema_version": "1.0",
+            "event_type": "add_to_cart",
+            "source": "web",
+            "user_id": "u_24e",
+            "session_id": "sess_exact_24h_ok",
+            "event_timestamp": "2026-12-01T10:00:00Z",
+            "ingested_at": "2026-12-01T10:00:01Z",
+            "payload": {"product_id": "p1", "quantity": 1, "unit_price": "10.00"},
+        },
+        {
+            "event_id": "evt_24e_start",
+            "schema_version": "1.0",
+            "event_type": "checkout_started",
+            "source": "web",
+            "user_id": "u_24e",
+            "session_id": "sess_exact_24h_ok",
+            "event_timestamp": "2026-12-01T10:05:00Z",
+            "ingested_at": "2026-12-01T10:05:01Z",
+            "payload": {
+                "cart_value": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+        {
+            "event_id": "evt_24e_done",
+            "schema_version": "1.0",
+            "event_type": "checkout_completed",
+            "source": "web",
+            "user_id": "u_24e",
+            "session_id": "sess_exact_24h_ok",
+            "event_timestamp": "2026-12-02T10:05:00Z",
+            "ingested_at": "2026-12-02T10:05:01Z",
+            "payload": {
+                "order_id": "ord_24e",
+                "total_amount": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+        # 4) Valid direct add_to_cart without product_view -> reached_add_to_cart=True, reached_checkout_completed=True
+        {
+            "event_id": "evt_nv_add",
+            "schema_version": "1.0",
+            "event_type": "add_to_cart",
+            "source": "web",
+            "user_id": "u_nv",
+            "session_id": "sess_no_view_ok",
+            "event_timestamp": "2026-12-01T10:00:00Z",
+            "ingested_at": "2026-12-01T10:00:01Z",
+            "payload": {"product_id": "p1", "quantity": 1, "unit_price": "10.00"},
+        },
+        {
+            "event_id": "evt_nv_start",
+            "schema_version": "1.0",
+            "event_type": "checkout_started",
+            "source": "web",
+            "user_id": "u_nv",
+            "session_id": "sess_no_view_ok",
+            "event_timestamp": "2026-12-01T10:05:00Z",
+            "ingested_at": "2026-12-01T10:05:01Z",
+            "payload": {
+                "cart_value": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+        {
+            "event_id": "evt_nv_done",
+            "schema_version": "1.0",
+            "event_type": "checkout_completed",
+            "source": "web",
+            "user_id": "u_nv",
+            "session_id": "sess_no_view_ok",
+            "event_timestamp": "2026-12-01T10:10:00Z",
+            "ingested_at": "2026-12-01T10:10:01Z",
+            "payload": {
+                "order_id": "ord_nv",
+                "total_amount": "10.00",
+                "item_count": 1,
+                "items": [{"product_id": "p1", "quantity": 1, "unit_price": "10.00"}],
+            },
+        },
+    ]
+    _write_jsonl(lake / "bronze" / "ingest_date=2026-12-01" / "events_1.jsonl", records)
+    run_bronze_to_silver(spark, _make_config(lake))
+    run_silver_to_gold(spark, _make_config(lake, as_of_iso="2026-12-02T12:00:00Z"))
+
+    funnel_df = spark.read.parquet(str(lake / "gold" / "conversion_funnel_daily"))
+    funnel_map = {(r.session_id, r.cart_cycle): r for r in funnel_df.collect()}
+
+    r_ord = funnel_map[("sess_add_before_view", 1)]
+    assert r_ord.reached_view is True
+    assert r_ord.reached_add_to_cart is False
+    assert r_ord.reached_checkout_started is False
+
+    r_over = funnel_map[("sess_late_24h_over", 1)]
+    assert r_over.reached_checkout_started is True
+    assert r_over.reached_checkout_completed is False
+
+    r_exact = funnel_map[("sess_exact_24h_ok", 1)]
+    assert r_exact.reached_checkout_started is True
+    assert r_exact.reached_checkout_completed is True
+
+    r_nv = funnel_map[("sess_no_view_ok", 1)]
+    assert r_nv.reached_view is False
+    assert r_nv.reached_add_to_cart is True
+    assert r_nv.reached_checkout_started is True
+    assert r_nv.reached_checkout_completed is True
+
+

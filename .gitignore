@@ -38,3 +38,4 @@ Thumbs.db
 
 # Local-only audit and acceptance reports
 docs/audit/
+.agents/

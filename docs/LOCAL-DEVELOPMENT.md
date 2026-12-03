@@ -16,7 +16,8 @@ cp -n .env.example .env
 
 Important security & port defaults:
 - `APP_SECURITY_API_KEY_ENABLED`: defaults to `false` for quick local integration if unset, or set `APP_SECURITY_API_KEY_ENABLED=true` with a non-blank `APP_SECURITY_API_KEY` (the API fails closed at startup if `api-key-enabled=true` and key is blank).
-- `API_HOST_PORT`: defaults to `8081` on `127.0.0.1` in `.env` / Compose so local port `8080` conflicts are avoided.
+- `API_HOST_PORT`: defaults to `8080` on `127.0.0.1` in `.env.example` and `docker-compose.yml`. If host port `8080` is already occupied, override `API_HOST_PORT=8081` (or another free port) in `.env` before starting Compose.
+- `APP_REDIS_ENABLED` & `APP_ABANDON_WORKER_ENABLED`: default to `false` so `--profile phase1` and `--profile phase2` (which do not start Redis) remain healthy. Set both to `true` in `.env` when running `--profile always-on` so Redis `/actuator/health` and `CartAbandonWorker` are active.
 
 ## 3. Building & Starting Services Safely
 
@@ -32,7 +33,7 @@ docker compose --profile always-on up -d --build
 
 Verify infrastructure health:
 ```bash
-curl -sf http://127.0.0.1:${API_HOST_PORT:-8081}/actuator/health
+curl -sf http://127.0.0.1:${API_HOST_PORT:-8080}/actuator/health
 docker exec clickstream-mongodb mongosh --quiet --eval "rs.status().myState"   # Expect 1 (PRIMARY)
 docker exec clickstream-redis redis-cli config get maxmemory-policy          # Expect noeviction
 ```
