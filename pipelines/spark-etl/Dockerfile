@@ -8,6 +8,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 1000 appgroup && useradd -u 1000 -g 1000 -m appuser \
+    && useradd -u 1001 -g 1000 -d /tmp -M -s /bin/sh runner \
     && mkdir -p /data/lake /app /tmp/spark-events \
     && chown -R appuser:appgroup /data /app /tmp/spark-events
 
