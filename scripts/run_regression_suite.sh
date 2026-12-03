@@ -13,7 +13,10 @@ if [ "$FREE_MB" -lt "$MIN_FREE_MB" ]; then
   exit 1
 fi
 
+MAVEN_LOG=$(mktemp)
+
 cleanup() {
+  rm -f "$MAVEN_LOG"
   "${compose[@]}" down --volumes --remove-orphans >/dev/null
 }
 trap cleanup EXIT
@@ -21,12 +24,27 @@ trap cleanup EXIT
 "${compose[@]}" run --rm --no-deps --pull never mongo-init
 
 echo "=== [1/5] Java Ingestion & Serving API (21+ tests) ==="
-docker run --rm --network "$NET_NAME" \
-  -v "$(pwd)/services/ingestion-serving-api:/app" -w /app \
-  -v maven_repo_cache:/root/.m2 \
-  -e TEST_MONGO_URI="mongodb://mongodb:27017/clickstream_test_db?replicaSet=rs0" \
-  -e REDIS_HOST=redis -e REDIS_PORT=6379 \
-  maven:3.9.9-eclipse-temurin-21-alpine mvn -B test
+for attempt in 1 2 3 4; do
+  if docker run --rm --network "$NET_NAME" \
+    -v "$(pwd)/services/ingestion-serving-api:/app" -w /app \
+    -v maven_repo_cache:/root/.m2 \
+    -e TEST_MONGO_URI="mongodb://mongodb:27017/clickstream_test_db?replicaSet=rs0" \
+    -e REDIS_HOST=redis -e REDIS_PORT=6379 \
+    maven:3.9.9-eclipse-temurin-21-alpine mvn -B -U test 2>&1 | tee "$MAVEN_LOG"; then
+    break
+  else
+    statuses=("${PIPESTATUS[@]}")
+    if [ "${statuses[1]}" -ne 0 ]; then
+      exit "${statuses[1]}"
+    fi
+    if [ "$attempt" -eq 4 ] || ! grep -Eq 'Could not transfer artifact.*(status code: 429|Too Many Requests)' "$MAVEN_LOG"; then
+      exit "${statuses[0]}"
+    fi
+    delay=$((15 * 2 ** (attempt - 1)))
+    echo "[HARNESS] Maven Central HTTP 429; retry $attempt/3 in ${delay}s."
+    sleep "$delay"
+  fi
+done
 
 echo "=== [2/5] Python CDC Consumers (12+ tests) ==="
 docker run --rm --network "$NET_NAME" \
