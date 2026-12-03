@@ -20,7 +20,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
-# Data Lake & runtime outputs
+# Data Lake, Iceberg & runtime outputs
 data/lake/
 *.jsonl
 *.parquet
@@ -36,6 +36,15 @@ Thumbs.db
 .vscode/
 *.swp
 
-# Local-only audit and acceptance reports
+# Local-only audit, agent runners & patches
 docs/audit/
 .agents/
+.v2_runner/
+*.patch
+
+# V2 Benchmark & Chaos Raw Evidence (giữ lại benchmarks/baselines/*.json)
+benchmarks/evidence/
+benchmarks/raw/
+.verify_k6_lake/
+.chaos_tmp/
+.bench_tmp/
