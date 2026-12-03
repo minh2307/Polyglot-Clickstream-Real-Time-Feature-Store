@@ -29,8 +29,8 @@ import org.springframework.stereotype.Service;
 @Service
 public class OnlineFeatureService {
 
-    private static final long ONE_HOUR_MS = 3_600_000L;
-    private static final long TWENTY_FOUR_HOURS_MS = 86_400_000L;
+    private static final String ONE_HOUR_MS = "3600000";
+    private static final String TWENTY_FOUR_HOURS_MS = "86400000";
     private static final int TRENDING_BUCKETS_1H = 13;
     private static final long BUCKET_STEP_SEC = 300L;
 
@@ -38,6 +38,7 @@ public class OnlineFeatureService {
     private final AppProperties properties;
     private final Clock clock;
     private final DefaultRedisScript<List> trendingScript;
+    private final DefaultRedisScript<List> rollingScript;
 
     public OnlineFeatureService(
             StringRedisTemplate redisTemplate,
@@ -49,6 +50,9 @@ public class OnlineFeatureService {
         this.trendingScript = new DefaultRedisScript<>();
         this.trendingScript.setLocation(new ClassPathResource("lua/query_trending_1h.lua"));
         this.trendingScript.setResultType(List.class);
+        this.rollingScript = new DefaultRedisScript<>();
+        this.rollingScript.setLocation(new ClassPathResource("lua/query_rolling_features.lua"));
+        this.rollingScript.setResultType(List.class);
     }
 
     public TrendingProductsResponse getTrendingProducts(String window, int limit) {
@@ -103,24 +107,22 @@ public class OnlineFeatureService {
     public UserFeaturesResponse getUserFeatures(String userId, Instant explicitAsOf) {
         boolean prune = explicitAsOf == null;
         Instant asOf = explicitAsOf != null ? explicitAsOf : Instant.now(clock);
-        long asOfMs = asOf.toEpochMilli();
-        String p = properties.getRedis().getKeyPrefix();
-
-        long views1h = countRollingWindow(p + "feature:user:" + userId + ":views", asOfMs, ONE_HOUR_MS, prune);
-        long searches1h = countRollingWindow(p + "feature:user:" + userId + ":searches", asOfMs, ONE_HOUR_MS, prune);
-        long cartAdds24h = countRollingWindow(p + "feature:user:" + userId + ":cart_adds", asOfMs, TWENTY_FOUR_HOURS_MS, prune);
-
-        return new UserFeaturesResponse(userId, asOf, new UserFeatureVector(views1h, searches1h, cartAdds24h));
+        String prefix = properties.getRedis().getKeyPrefix() + "feature:user:" + userId;
+        List<?> counts = redisTemplate.execute(rollingScript,
+                List.of(prefix + ":views", prefix + ":searches", prefix + ":cart_adds"),
+                Long.toString(asOf.toEpochMilli()), prune ? "1" : "0", ONE_HOUR_MS, ONE_HOUR_MS, TWENTY_FOUR_HOURS_MS);
+        return new UserFeaturesResponse(userId, asOf,
+                new UserFeatureVector(countAt(counts, 0), countAt(counts, 1), countAt(counts, 2)));
     }
 
     public ProductFeaturesResponse getProductFeatures(String productId, Instant explicitAsOf) {
         boolean prune = explicitAsOf == null;
         Instant asOf = explicitAsOf != null ? explicitAsOf : Instant.now(clock);
-        long asOfMs = asOf.toEpochMilli();
-        String p = properties.getRedis().getKeyPrefix();
-
-        long views1h = countRollingWindow(p + "feature:product:" + productId + ":views", asOfMs, ONE_HOUR_MS, prune);
-        long carts1h = countRollingWindow(p + "feature:product:" + productId + ":cart_adds", asOfMs, ONE_HOUR_MS, prune);
+        String prefix = properties.getRedis().getKeyPrefix() + "feature:product:" + productId;
+        List<?> counts = redisTemplate.execute(rollingScript, List.of(prefix + ":views", prefix + ":cart_adds"),
+                Long.toString(asOf.toEpochMilli()), prune ? "1" : "0", ONE_HOUR_MS, ONE_HOUR_MS);
+        long views1h = countAt(counts, 0);
+        long carts1h = countAt(counts, 1);
         double rate = views1h > 0
                 ? BigDecimal.valueOf((double) carts1h / views1h).setScale(4, RoundingMode.HALF_UP).doubleValue()
                 : 0.0;
@@ -164,17 +166,8 @@ public class OnlineFeatureService {
         );
     }
 
-    private long countRollingWindow(String key, long asOfMs, long windowMs, boolean pruneExpired) {
-        long minInclusive = asOfMs - windowMs;
-        if (pruneExpired) {
-            redisTemplate.opsForZSet().removeRangeByScore(
-                    key,
-                    Double.NEGATIVE_INFINITY,
-                    (double) (minInclusive - 1L)
-            );
-        }
-        Long count = redisTemplate.opsForZSet().count(key, minInclusive, asOfMs);
-        return count != null ? count : 0L;
+    private static long countAt(List<?> counts, int index) {
+        return counts == null ? 0 : ((Number) counts.get(index)).longValue();
     }
 
     private static long parseLong(Object raw, long fallback) {

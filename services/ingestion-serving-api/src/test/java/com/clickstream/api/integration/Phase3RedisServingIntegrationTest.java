@@ -146,6 +146,16 @@ class Phase3RedisServingIntegrationTest {
         assertEquals(HttpStatus.OK, recent.getStatusCode());
         assertEquals(2, recent.getBody().productIds().size());
 
+        // Explicit as_of includes the exact lower boundary and leaves older data available.
+        String viewsKey = PREFIX + "feature:user:u_p3:views";
+        redisTemplate.opsForZSet().add(viewsKey, "evt_boundary", (double) (nowMs - 3_600_000L));
+        var atBoundary = restTemplate.getForEntity("/api/v1/features/users/u_p3?as_of=" + Instant.ofEpochMilli(nowMs),
+                UserFeaturesResponse.class);
+        assertEquals(HttpStatus.OK, atBoundary.getStatusCode());
+        assertEquals(3L, atBoundary.getBody().features().totalViews1h());
+        assertNotNull(redisTemplate.opsForZSet().score(viewsKey, "evt_old"));
+        redisTemplate.opsForZSet().remove(viewsKey, "evt_boundary");
+
         // 3. User features (expired evt_old pruned -> total_views_1h == 2)
         ResponseEntity<UserFeaturesResponse> uFeat = restTemplate.getForEntity(
                 "/api/v1/features/users/u_p3", UserFeaturesResponse.class);
@@ -153,6 +163,7 @@ class Phase3RedisServingIntegrationTest {
         assertEquals(2L, uFeat.getBody().features().totalViews1h());
         assertEquals(1L, uFeat.getBody().features().searchCount1h());
         assertEquals(1L, uFeat.getBody().features().cartAddCount24h());
+        assertNull(redisTemplate.opsForZSet().score(viewsKey, "evt_old"));
 
         // 4. Product features (1/2 = 0.5)
         ResponseEntity<ProductFeaturesResponse> pFeat = restTemplate.getForEntity(

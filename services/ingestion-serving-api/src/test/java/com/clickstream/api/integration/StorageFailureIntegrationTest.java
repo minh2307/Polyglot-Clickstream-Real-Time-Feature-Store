@@ -5,6 +5,15 @@ import com.clickstream.api.dto.IngestionResponses.BatchIngestionResponse;
 import com.clickstream.api.dto.IngestionResponses.BatchItemStatus;
 import com.clickstream.api.model.EventDocument;
 import com.mongodb.MongoTimeoutException;
+import com.mongodb.MongoBulkWriteException;
+import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteError;
+import com.mongodb.bulk.BulkWriteResult;
+import java.util.List;
+import org.bson.BsonDocument;
+import org.springframework.data.mongodb.BulkOperationException;
+import org.springframework.data.mongodb.core.BulkOperations;
+import org.springframework.data.mongodb.core.BulkOperations.BulkMode;
 import java.time.Instant;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -25,8 +34,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.*;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class StorageFailureIntegrationTest {
@@ -66,6 +74,8 @@ class StorageFailureIntegrationTest {
         doThrow(new DataAccessResourceFailureException("timeout", new MongoTimeoutException("Simulated timeout")))
                 .when(mongoTemplate).insert(any(EventDocument.class));
 
+        doThrow(new DataAccessResourceFailureException("timeout", new MongoTimeoutException("Simulated timeout")))
+                .when(mongoTemplate).bulkOps(BulkMode.UNORDERED, EventDocument.class);
         try {
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
@@ -123,9 +133,17 @@ class StorageFailureIntegrationTest {
         }
 
         // Partial ACCEPTED + RETRYABLE_ERROR -> 202 Accepted with per-item summary
-        doThrow(new DataAccessResourceFailureException("timeout", new MongoTimeoutException("Simulated timeout")))
-                .when(mongoTemplate).insert(org.mockito.ArgumentMatchers.<EventDocument>argThat(
-                        doc -> doc != null && "evt_partial_2".equals(doc.getEventId())));
+        BulkOperations bulk = mock(BulkOperations.class);
+        doReturn(bulk).when(mongoTemplate).bulkOps(BulkMode.UNORDERED, EventDocument.class);
+        when(bulk.insert(anyList())).thenAnswer(invocation -> {
+            List<EventDocument> items = invocation.getArgument(0);
+            mongoTemplate.insert(items.getFirst());
+            return bulk;
+        });
+        var timeout = new BulkWriteError(50, "timeout", new BsonDocument(), 1);
+        var driver = new MongoBulkWriteException(BulkWriteResult.acknowledged(1, 0, 0, 0, List.of(), List.of()),
+                List.of(timeout), null, new ServerAddress(), java.util.Set.of());
+        when(bulk.execute()).thenThrow(new BulkOperationException("partial timeout", driver));
         try {
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);

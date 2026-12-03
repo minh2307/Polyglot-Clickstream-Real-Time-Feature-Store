@@ -13,7 +13,16 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoTimeoutException;
+import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteError;
+import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.bulk.WriteConcernError;
+import org.bson.BsonDocument;
+import org.springframework.data.mongodb.BulkOperationException;
+import org.springframework.data.mongodb.core.BulkOperations;
+import org.springframework.data.mongodb.core.BulkOperations.BulkMode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.validation.Validation;
 import java.time.Clock;
@@ -23,8 +32,8 @@ import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.mockito.ArgumentMatchers;
 import org.springframework.dao.DataAccessResourceFailureException;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -62,7 +71,7 @@ class EventIngestionServiceBatchTest {
     }
 
     @Test
-    void batchDistinguishesAcceptedDuplicateRejectedAndRetryableErrorWithFailFast() throws Exception {
+    void batchDistinguishesAcceptedDuplicateRejectedAndRetryableError() throws Exception {
         JsonNode item0Valid = objectMapper.readTree("""
                 {"event_id":"evt_batch_0001","schema_version":"1.0","event_type":"product_view",
                  "source":"web_client","user_id":"u1","session_id":"s1","event_timestamp":"2026-12-01T09:59:50Z",
@@ -84,16 +93,15 @@ class EventIngestionServiceBatchTest {
                  "source":"web_client","user_id":"u1","session_id":"s1","event_timestamp":"2026-12-01T09:59:54Z",
                  "payload":{"product_id":"p4","category":"Laptop","price":-5.00}}""");
 
-        when(mongoTemplate.insert(any(EventDocument.class))).thenAnswer(inv -> {
-            EventDocument doc = inv.getArgument(0);
-            return switch (doc.getEventId()) {
-                case "evt_batch_0001" -> doc;
-                case "evt_batch_0002" -> throw new DuplicateKeyException("dup");
-                case "evt_batch_0003" -> throw new DataAccessResourceFailureException(
-                        "timeout", new MongoTimeoutException("Timed out"));
-                default -> fail("insert should not be called after storage failure: " + doc.getEventId());
-            };
-        });
+        var duplicate = new BulkWriteError(11000, "index: uq_events_event_id dup key", new BsonDocument(), 1);
+        var timeout = new BulkWriteError(50, "time limit", new BsonDocument(), 2);
+        var rejected = new BulkWriteError(121, "validation failure", new BsonDocument(), 3);
+        var driver = new MongoBulkWriteException(BulkWriteResult.acknowledged(1, 0, 0, 0, List.of(), List.of()),
+                List.of(duplicate, timeout, rejected), null, new ServerAddress(), java.util.Set.of());
+        BulkOperations bulk = mock(BulkOperations.class);
+        when(mongoTemplate.bulkOps(BulkMode.UNORDERED, EventDocument.class)).thenReturn(bulk);
+        when(bulk.insert(anyList())).thenReturn(bulk);
+        when(bulk.execute()).thenThrow(new BulkOperationException("partial error", driver));
 
         BatchIngestionResponse resp = service.ingestBatch(
                 new BatchIngestionRequest(List.of(item0Valid, item1Dup, item2Timeout, item3ValidAfterFailure, item4InvalidAfterFailure)));
@@ -101,17 +109,36 @@ class EventIngestionServiceBatchTest {
         assertEquals(5, resp.totalReceived());
         assertEquals(1, resp.acceptedCount());
         assertEquals(1, resp.duplicateCount());
-        assertEquals(1, resp.rejectedCount());
-        assertEquals(2, resp.retryableErrorCount());
+        assertEquals(2, resp.rejectedCount());
+        assertEquals(1, resp.retryableErrorCount());
 
         assertEquals(BatchItemStatus.ACCEPTED, resp.results().get(0).status());
         assertEquals(BatchItemStatus.DUPLICATE_IGNORED, resp.results().get(1).status());
         assertEquals(BatchItemStatus.RETRYABLE_ERROR, resp.results().get(2).status());
         assertEquals("evt_batch_0003", resp.results().get(2).eventId());
-        assertEquals(BatchItemStatus.RETRYABLE_ERROR, resp.results().get(3).status());
+        assertEquals(BatchItemStatus.REJECTED, resp.results().get(3).status());
         assertEquals("evt_batch_0004", resp.results().get(3).eventId());
         assertEquals(BatchItemStatus.REJECTED, resp.results().get(4).status());
-        verify(mongoTemplate, times(3)).insert(any(EventDocument.class));
+        verify(bulk).insert(ArgumentMatchers.<List<Object>>argThat(items -> items.size() == 4));
+    }
+
+    @Test
+    void writeConcernFailureLeavesUnconfirmedInsertsAndTheirDuplicatesRetryable() throws Exception {
+        JsonNode item = objectMapper.readTree("""
+                {"event_id":"evt_concern_01","schema_version":"1.0","event_type":"product_view",
+                 "source":"web_client","user_id":"u1","session_id":"s1","event_timestamp":"2026-12-01T09:59:50Z",
+                 "payload":{"product_id":"p1","category":"Laptop","price":100.00}}""");
+        var concern = new WriteConcernError(64, "WriteConcernFailed", "unconfirmed", new BsonDocument());
+        var driver = new MongoBulkWriteException(BulkWriteResult.acknowledged(1, 0, 0, 0, List.of(), List.of()),
+                List.of(), concern, new ServerAddress(), java.util.Set.of());
+        BulkOperations bulk = mock(BulkOperations.class);
+        when(mongoTemplate.bulkOps(BulkMode.UNORDERED, EventDocument.class)).thenReturn(bulk);
+        when(bulk.insert(anyList())).thenReturn(bulk);
+        when(bulk.execute()).thenThrow(new org.springframework.dao.DataIntegrityViolationException("concern", driver));
+        var result = service.ingestBatch(new BatchIngestionRequest(List.of(item, item)));
+        assertEquals(2, result.retryableErrorCount());
+        assertEquals(0, result.duplicateCount());
+        assertEquals(0, result.acceptedCount());
     }
 
     @Test

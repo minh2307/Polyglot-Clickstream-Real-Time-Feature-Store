@@ -361,6 +361,39 @@ class ClickstreamReplicaSetIntegrationTest {
         assertEquals("VALIDATION_ERROR", overBatchResp.getBody().errorCode());
     }
 
+    @Test
+    void unorderedBulkKeepsFirstInBatchAndDistinguishesOtherUniqueConflicts() {
+        var collection = mongoTemplate.getCollection("events");
+        collection.createIndex(new Document("session_id", 1),
+                new com.mongodb.client.model.IndexOptions().unique(true).name("only_one_per_session"));
+        try {
+            String event = """
+                    {"event_id":"%s","schema_version":"1.0","event_type":"product_view","source":"web_client",
+                     "user_id":"u1","session_id":"%s","event_timestamp":"%s",
+                     "payload":{"product_id":"%s","category":"Laptop","price":100.00}}""";
+            String now = Instant.now().minusSeconds(5).toString();
+            String first = event.formatted("evt_phase7_first", "s1", now, "first");
+            String duplicate = event.formatted("evt_phase7_first", "s2", now, "duplicate");
+            String seed = event.formatted("evt_phase7_seed", "s3", now, "seed");
+            String rejected = event.formatted("evt_phase7_failed", "s3", now, "conflict");
+            String repeatRejected = event.formatted("evt_phase7_failed", "s4", now, "conflict");
+            String last = event.formatted("evt_phase7_last", "s5", now, "last");
+            assertEquals(HttpStatus.ACCEPTED, postJson("/api/v1/events", seed, SingleIngestionResponse.class).getStatusCode());
+            String batch = "{\"events\":[" + String.join(",", first, duplicate, seed, rejected, repeatRejected, last) + "]}";
+            var response = postJson("/api/v1/events/batch", batch, BatchIngestionResponse.class);
+            assertEquals(HttpStatus.ACCEPTED, response.getStatusCode());
+            assertEquals(java.util.List.of(BatchItemStatus.ACCEPTED, BatchItemStatus.DUPLICATE_IGNORED,
+                    BatchItemStatus.DUPLICATE_IGNORED, BatchItemStatus.REJECTED, BatchItemStatus.REJECTED,
+                    BatchItemStatus.ACCEPTED), response.getBody().results().stream().map(item -> item.status()).toList());
+            Document stored = collection.find(new Document("event_id", "evt_phase7_first")).first();
+            assertNotNull(stored);
+            assertEquals("first", stored.get("payload", Document.class).getString("product_id"));
+            assertEquals(3, collection.countDocuments());
+        } finally {
+            collection.dropIndex("only_one_per_session");
+        }
+    }
+
     private <T> ResponseEntity<T> postJson(String path, String json, Class<T> type) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);

@@ -2,31 +2,23 @@
 set -euo pipefail
 
 MIN_FREE_MB=4608
-NET_NAME="polyglotclickstreamreal-timefeaturestore_clickstream-net"
-STARTED_INFRA=0
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+PROJECT="phase7-regression-$(id -u)-$$"
+NET_NAME="${PROJECT}_default"
+compose=(docker compose --env-file /dev/null -p "$PROJECT" -f benchmarks/compose.core.yml)
 
-cleanup() {
-  if [ "$STARTED_INFRA" -eq 1 ]; then
-    echo "[HARNESS] Dung tam mongodb & redis vua bat cho test..."
-    docker compose stop mongodb redis >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup EXIT
-
-# 1. Kiem tra an toan o dia & AppArmor
 FREE_MB=$(df -Pk / | awk 'NR==2 {print int($4/1024)}')
 if [ "$FREE_MB" -lt "$MIN_FREE_MB" ]; then
   echo "[FAIL] O dia / chi con ${FREE_MB} MiB (< ${MIN_FREE_MB} MiB)."
   exit 1
 fi
 
-# 2. Dam bao MongoDB & Redis san sang cho Java + CDC integration tests
-if ! docker ps --format '{{.Names}}' | grep -q '^clickstream-mongodb$'; then
-  echo "[HARNESS] Khoi dong tam mongodb & redis..."
-  docker compose up -d mongodb redis
-  STARTED_INFRA=1
-  sleep 4
-fi
+cleanup() {
+  "${compose[@]}" down --volumes --remove-orphans >/dev/null
+}
+trap cleanup EXIT
+"${compose[@]}" up -d --pull never --wait mongodb redis
+"${compose[@]}" run --rm --no-deps --pull never mongo-init
 
 echo "=== [1/5] Java Ingestion & Serving API (21+ tests) ==="
 docker run --rm --network "$NET_NAME" \
@@ -57,5 +49,8 @@ echo "=== [5/5] Simulator (1+ tests) ==="
 docker run --rm --entrypoint pytest -m 256m \
   -v "$(pwd)/tools/simulator:/app" -w /app \
   polyglot-simulator:latest -v tests/
+
+echo "=== Phase 7 benchmark harness tests ==="
+python3 -m unittest discover -s benchmarks/tests -v
 
 echo "=== ALL REGRESSION SUITES PASSED ==="

@@ -1,0 +1,52 @@
+name: Regression CI
+
+on:
+  push:
+    branches: [main, release/v2.0]
+  pull_request:
+    branches: [main, release/v2.0]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    name: Compose and regression suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose configuration
+        run: |
+          docker compose --env-file /dev/null --profile '*' config --quiet
+          docker compose --env-file /dev/null -f benchmarks/compose.core.yml config --quiet
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-${{ hashFiles('services/ingestion-serving-api/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-maven-
+
+      - name: Prepare regression images
+        run: |
+          docker compose --env-file /dev/null -f benchmarks/compose.core.yml pull mongodb redis
+          docker pull maven:3.9.9-eclipse-temurin-21-alpine
+          docker build -t polyglot-cdc-consumers:latest services/cdc-consumers
+          docker build -t polyglot-spark-etl:latest pipelines/spark-etl
+          docker build -t polyglot-duckdb-analytics:latest analytics/duckdb
+          docker build -t polyglot-simulator:latest tools/simulator
+
+      - name: Run Java, CDC, PySpark, DuckDB, Simulator and benchmark harness tests
+        run: |
+          mkdir -p "$HOME/.m2"
+          # Share the runner cache with the named volume used by the regression script.
+          docker volume create --driver local \
+            --opt type=none --opt o=bind --opt "device=$HOME/.m2" maven_repo_cache
+          bash scripts/run_regression_suite.sh

@@ -15,7 +15,11 @@ import com.clickstream.api.validation.EventEnvelopeValidator;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoClientException;
+import com.mongodb.MongoException;
+import com.mongodb.MongoWriteConcernException;
+import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.MongoExecutionTimeoutException;
 import com.mongodb.MongoNodeIsRecoveringException;
 import com.mongodb.MongoNotPrimaryException;
@@ -25,11 +29,18 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.TransientDataAccessException;
+import org.springframework.data.mongodb.core.BulkOperations.BulkMode;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -88,87 +99,123 @@ public class EventIngestionService {
                     "VALIDATION_ERROR",
                     "events batch size exceeds configured limit of " + maxBatchSize);
         }
-        List<BatchItemResult> results = new ArrayList<>(rawItems.size());
+        BatchItemResult[] results = new BatchItemResult[rawItems.size()];
+        EventDocument[] documents = new EventDocument[rawItems.size()];
+        long[] starts = new long[rawItems.size()];
+        Map<String, Integer> candidates = new LinkedHashMap<>();
+
+        for (int i = 0; i < rawItems.size(); i++) {
+            JsonNode item = rawItems.get(i);
+            starts[i] = System.nanoTime();
+            try {
+                if (item == null || !item.isObject()) {
+                    throw new EventValidationException("VALIDATION_ERROR", "Batch item must be a JSON object");
+                }
+                EventEnvelopeRequest envelope = objectMapper.treeToValue(item, EventEnvelopeRequest.class);
+                EventDocument doc = envelopeValidator.validateAndBuildDocument(envelope);
+                documents[i] = doc;
+                candidates.putIfAbsent(doc.getEventId(), i);
+            } catch (EventValidationException ex) {
+                results[i] = new BatchItemResult(i, extractRawEventId(item),
+                        BatchItemStatus.REJECTED, ex.getErrorCode(), ex.getMessage());
+            } catch (JsonProcessingException | IllegalArgumentException ex) {
+                results[i] = new BatchItemResult(i, extractRawEventId(item),
+                        BatchItemStatus.REJECTED, "VALIDATION_ERROR", "Malformed event item");
+            }
+        }
+
+        if (!candidates.isEmpty()) {
+            List<Integer> requestIndices = new ArrayList<>(candidates.values());
+            List<EventDocument> inserts = requestIndices.stream().map(i -> documents[i]).toList();
+            Map<Integer, BulkWriteError> errors = new HashMap<>();
+            boolean confirmed;
+            try {
+                var result = mongoTemplate.bulkOps(BulkMode.UNORDERED, EventDocument.class)
+                        .insert(inserts).execute();
+                confirmed = result.wasAcknowledged() && result.getInsertedCount() == inserts.size();
+            } catch (RuntimeException ex) {
+                MongoBulkWriteException bulk = findBulkException(ex);
+                if (bulk != null) {
+                    bulk.getWriteErrors().forEach(error -> errors.put(error.getIndex(), error));
+                    var result = bulk.getWriteResult();
+                    confirmed = bulk.getWriteConcernError() == null && result.wasAcknowledged()
+                            && result.getInsertedCount() + errors.size() == inserts.size();
+                } else if (isTransientStorageFailure(ex) || ex instanceof MongoException) {
+                    confirmed = false;
+                } else if (ex instanceof DataIntegrityViolationException) {
+                    for (int i : requestIndices) {
+                        results[i] = storageResult(i, documents[i].getEventId(), BatchItemStatus.REJECTED);
+                    }
+                    confirmed = false;
+                } else {
+                    throw ex;
+                }
+            }
+            for (int index = 0; index < requestIndices.size(); index++) {
+                int i = requestIndices.get(index);
+                if (results[i] != null) {
+                    continue;
+                }
+                BulkWriteError error = errors.get(index);
+                BatchItemStatus status = confirmed ? BatchItemStatus.ACCEPTED : BatchItemStatus.RETRYABLE_ERROR;
+                if (error != null) {
+                    if (error.getCode() == 11000 && error.getMessage().contains("index: uq_events_event_id ")) {
+                        status = BatchItemStatus.DUPLICATE_IGNORED;
+                    } else if (error.getCode() == 50 || error.getCode() == 262
+                            || error.getCode() == 64 || error.getCode() == 91 || error.getCode() == 11600) {
+                        status = BatchItemStatus.RETRYABLE_ERROR;
+                    } else {
+                        status = BatchItemStatus.REJECTED;
+                    }
+                }
+                results[i] = storageResult(i, documents[i].getEventId(), status);
+            }
+        }
 
         int accepted = 0;
         int duplicate = 0;
         int rejected = 0;
-        int retryableError = 0;
-        boolean storageUnavailable = false;
-
-        for (int i = 0; i < rawItems.size(); i++) {
-            JsonNode itemNode = rawItems.get(i);
-            String rawEventId = extractRawEventId(itemNode);
-            long startNanos = System.nanoTime();
-
-            EventDocument doc;
-            try {
-                if (itemNode == null || !itemNode.isObject()) {
-                    throw new EventValidationException("VALIDATION_ERROR", "Batch item must be a JSON object");
-                }
-                EventEnvelopeRequest envelope = objectMapper.treeToValue(itemNode, EventEnvelopeRequest.class);
-                doc = envelopeValidator.validateAndBuildDocument(envelope);
-            } catch (EventValidationException ex) {
-                rejected++;
-                recordOutcome("unknown", "rejected", startNanos);
-                results.add(new BatchItemResult(
-                        i, rawEventId, BatchItemStatus.REJECTED, ex.getErrorCode(), ex.getMessage()));
-                continue;
-            } catch (JsonProcessingException | IllegalArgumentException ex) {
-                rejected++;
-                recordOutcome("unknown", "rejected", startNanos);
-                String msg = ex.getMessage() != null ? ex.getMessage() : "Malformed event item";
-                results.add(new BatchItemResult(
-                        i, rawEventId, BatchItemStatus.REJECTED, "VALIDATION_ERROR", msg));
-                continue;
+        int retryable = 0;
+        for (int i = 0; i < results.length; i++) {
+            EventDocument doc = documents[i];
+            if (results[i] == null) {
+                BatchItemResult first = results[candidates.get(doc.getEventId())];
+                BatchItemStatus status = first.status() == BatchItemStatus.ACCEPTED
+                        ? BatchItemStatus.DUPLICATE_IGNORED : first.status();
+                results[i] = storageResult(i, doc.getEventId(), status);
             }
-
-            if (storageUnavailable) {
-                retryableError++;
-                recordOutcome(doc.getEventType(), "retryable_error", startNanos);
-                results.add(new BatchItemResult(
-                        i, doc.getEventId(), BatchItemStatus.RETRYABLE_ERROR,
-                        "STORAGE_UNAVAILABLE", "MongoDB unavailable during batch; retry with same event_id"));
-                continue;
+            BatchItemStatus status = results[i].status();
+            switch (status) {
+                case ACCEPTED -> accepted++;
+                case DUPLICATE_IGNORED -> duplicate++;
+                case REJECTED -> rejected++;
+                case RETRYABLE_ERROR -> retryable++;
             }
+            recordOutcome(doc == null ? "unknown" : doc.getEventType(),
+                    status.name().toLowerCase(Locale.ROOT), starts[i]);
+        }
+        return new BatchIngestionResponse(rawItems.size(), accepted, duplicate, rejected, retryable,
+                Arrays.asList(results));
+    }
 
-            try {
-                mongoTemplate.insert(doc);
-                accepted++;
-                recordOutcome(doc.getEventType(), "accepted", startNanos);
-                results.add(new BatchItemResult(
-                        i, doc.getEventId(), BatchItemStatus.ACCEPTED, null, null));
-            } catch (DuplicateKeyException ex) {
-                duplicate++;
-                recordOutcome(doc.getEventType(), "duplicate_ignored", startNanos);
-                results.add(new BatchItemResult(
-                        i, doc.getEventId(), BatchItemStatus.DUPLICATE_IGNORED, null, "Duplicate event_id"));
-            } catch (RuntimeException ex) {
-                if (isTransientStorageFailure(ex)) {
-                    storageUnavailable = true;
-                    retryableError++;
-                    recordOutcome(doc.getEventType(), "retryable_error", startNanos);
-                    results.add(new BatchItemResult(
-                            i, doc.getEventId(), BatchItemStatus.RETRYABLE_ERROR,
-                            "STORAGE_UNAVAILABLE", "MongoDB write timed out; retry with same event_id"));
-                } else {
-                    rejected++;
-                    recordOutcome(doc.getEventType(), "rejected", startNanos);
-                    results.add(new BatchItemResult(
-                            i, doc.getEventId(), BatchItemStatus.REJECTED,
-                            "PERSISTENCE_REJECTED", "Document rejected by MongoDB validation"));
-                }
+    private static BatchItemResult storageResult(int index, String eventId, BatchItemStatus status) {
+        return switch (status) {
+            case ACCEPTED -> new BatchItemResult(index, eventId, status, null, null);
+            case DUPLICATE_IGNORED -> new BatchItemResult(index, eventId, status, null, "Duplicate event_id");
+            case REJECTED -> new BatchItemResult(index, eventId, status,
+                    "PERSISTENCE_REJECTED", "Document rejected by MongoDB validation");
+            case RETRYABLE_ERROR -> new BatchItemResult(index, eventId, status,
+                    "STORAGE_UNAVAILABLE", "MongoDB write could not be confirmed; retry with same event_id");
+        };
+    }
+
+    private static MongoBulkWriteException findBulkException(Throwable ex) {
+        for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+            if (cause instanceof MongoBulkWriteException bulk) {
+                return bulk;
             }
         }
-
-        return new BatchIngestionResponse(
-                rawItems.size(),
-                accepted,
-                duplicate,
-                rejected,
-                retryableError,
-                results
-        );
+        return null;
     }
 
     private Instant findExistingIngestedAt(String eventId, Instant fallback) {
@@ -197,6 +244,7 @@ public class EventIngestionService {
         while (cursor != null) {
             if (cursor instanceof DataAccessResourceFailureException
                     || cursor instanceof TransientDataAccessException
+                    || cursor instanceof MongoWriteConcernException
                     || cursor instanceof MongoTimeoutException
                     || cursor instanceof MongoSocketException
                     || cursor instanceof MongoNodeIsRecoveringException

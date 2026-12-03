@@ -1,0 +1,182 @@
+import copy
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+from contextlib import redirect_stderr
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from collect_core import memory_bytes, memory_metrics, mock_record
+from compare_releases import ROLES, ROUTES, main, sha256
+
+
+class BenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        raw = self.directory / "raw.json"
+        raw.write_text("{}")
+        self.artifact = {"path": raw.name, "sha256": sha256(raw)}
+        self.paths = {release: self.directory / f"{release}.json" for release in ("v1", "v2")}
+        self.markdown = self.directory / "comparison.md"
+        self.baselines = {release: self.baseline(release) for release in self.paths}
+
+    def baseline(self, release):
+        result = mock_record("Baseline")
+        result.update(schema_version=1, release=release)
+        suite = mock_record("Suite")
+        suite.update(name="core", runs=[])
+        suite["workload"].update(mixed_vus=8, batch_vus=2, batch_size=50)
+        suite["environment"]["per_role_limits"] = {role: {"cpus": 1, "ram_bytes": 10**9} for role in ROLES}
+        for i in range(3):
+            run = mock_record("Run")
+            run["index"] = i
+            second = 2 * i + ((release == "v2") ^ (i % 2))
+            run["started_at"] = f"2026-12-03T13:42:{second:02d}Z"
+            run["k6_batch_slo"] = mock_record("K6")
+            run["memory"].update(sample_interval_ms=1000, sample_count=3, raw_samples=self.artifact,
+                                 peak_by_role_bytes={role: 100 * 1024**2 for role in ROLES}, peak_always_on_bytes=110 * 1024**2)
+            if release == "v2":
+                run["memory"]["peak_by_role_bytes"][ROLES[0]] = 90 * 1024**2
+            for profile in (run["k6"], run["k6_batch_slo"]):
+                profile.update(summary_export=self.artifact, batch_events_per_sec=600, combined_events_per_sec=700,
+                               http_reqs_per_sec=200)
+                for route in ROUTES:
+                    p95 = (100 if release == "v1" else 85) if route == "batch_ingest" else 10
+                    profile[route].update(samples=1, p50_ms=1, p95_ms=p95, p99_ms=p95 + 1)
+            run["spark"]["summary"] = self.artifact
+            run["duckdb"].update(exact_parity_passed=True, user_check_count=1, product_check_count=1,
+                                 summary=self.artifact, parity=self.artifact)
+            run["cdc"]["report"] = self.artifact
+            suite["runs"].append(run)
+        result["suites"] = [suite]
+        return result
+
+    def runs(self, release="v2"):
+        return self.baselines[release]["suites"][0]["runs"]
+
+    def run_cli(self, *options):
+        for release, baseline in self.baselines.items():
+            self.paths[release].write_text(json.dumps(baseline), encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            return main(["--baseline", str(self.paths["v1"]), "--candidate", str(self.paths["v2"]),
+                         "--phase", "7", "--out", str(self.markdown), *options])
+
+    def test_passes_exact_kpis_and_writes_signed_markdown(self):
+        for run in self.runs():
+            run["k6"]["combined_events_per_sec"] = 770
+            run["k6"]["http_req_failed_rate"] = 0.001
+        self.assertEqual(self.run_cli(), 0)
+        report = self.markdown.read_text()
+        for field in ("+15.00%", "+10.00%", "N/A (+0.10 đpt)", "SHA-256", "| PASS |"):
+            self.assertIn(field, report)
+
+    def test_uses_median_and_does_not_relax_required_kpis(self):
+        self.runs()[0]["k6"]["batch_ingest"].update(p95_ms=99, p99_ms=102)
+        self.assertEqual(self.run_cli(), 0)
+        self.runs()[1]["k6"]["batch_ingest"].update(p95_ms=85.01)
+        self.assertEqual(self.run_cli(), 1)
+
+    def test_per_run_slos_override_passing_median_and_jitter(self):
+        self.runs()[0]["k6"]["trending"].update(p95_ms=15, p99_ms=18)
+        self.assertEqual(self.run_cli(), 1)
+        self.runs()[0]["k6"]["trending"].update(p95_ms=10, p99_ms=12)
+        self.runs()[0]["k6_batch_slo"]["batch_events_per_sec"] = 499.999
+        self.assertEqual(self.run_cli(), 1)
+        self.runs()[0]["k6_batch_slo"]["batch_events_per_sec"] = 600
+        self.runs()[0]["k6"]["single_accepted"] = 1
+        self.assertEqual(self.run_cli(), 1)
+
+    def test_accepts_relative_or_absolute_jitter_only_where_applicable(self):
+        for run in self.runs():
+            run["k6"]["trending"].update(p95_ms=11)
+            run["k6"]["http_reqs_per_sec"] = 190
+        self.assertEqual(self.run_cli(), 0)
+        self.assertIn("-5.00%", self.markdown.read_text())
+        self.assertIn("< 1%", self.markdown.read_text())
+        for run in self.runs():
+            run["k6"]["trending"].update(p95_ms=11.001, p99_ms=12)
+        self.assertEqual(self.run_cli(), 1)
+
+    def test_zero_baseline_requires_absolute_jitter(self):
+        for run in self.runs("v1"):
+            run["k6"]["trending"].update(p50_ms=0, p95_ms=0, p99_ms=0)
+            run["k6"]["single_ingest"].update(p50_ms=0, p95_ms=0, p99_ms=0)
+        for run in self.runs():
+            run["k6"]["trending"].update(p50_ms=0, p95_ms=1, p99_ms=1)
+            run["k6"]["single_ingest"].update(p50_ms=0, p95_ms=0, p99_ms=0)
+        self.assertEqual(self.run_cli(), 0)
+        for run in self.runs():
+            run["k6"]["single_ingest"].update(p95_ms=.001, p99_ms=.001)
+        self.assertEqual(self.run_cli(), 1)
+
+    def test_fixture_limits_and_run_order_must_match(self):
+        original = copy.deepcopy(self.baselines["v2"])
+        for where in ("fixture", "limits", "order", "unpaired"):
+            self.baselines["v2"] = copy.deepcopy(original)
+            suite = self.baselines["v2"]["suites"][0]
+            if where == "fixture":
+                suite["workload"]["plan_sha256"] = "f" * 64
+            elif where == "limits":
+                suite["environment"]["per_role_limits"][ROLES[0]]["cpus"] = 2
+            elif where == "order":
+                suite["runs"].reverse()
+            else:
+                suite["runs"][1]["started_at"] = "2026-12-03T13:42:04.500Z"
+            self.assertEqual(self.run_cli("--artifact-check", "skip"), 2)
+
+    def test_rejects_incompatible_types_keys_and_inconsistent_rates(self):
+        original = copy.deepcopy(self.baselines["v2"])
+        for field, value in (("exact_parity_passed", 1), ("no_result_rate", .15),
+                             ("total_searches", "1"), ("trending_mae", float("nan")), ("alien_key", 1)):
+            self.baselines["v2"] = copy.deepcopy(original)
+            self.runs()[0]["duckdb"][field] = value
+            self.assertEqual(self.run_cli("--artifact-check", "skip"), 2)
+
+    def test_artifact_modes_missing_digest_mismatch_and_unavailable_phase(self):
+        raw = self.directory / "raw.json"
+        raw.write_text("tampered")
+        self.assertEqual(self.run_cli(), 2)
+        raw.unlink()
+        self.assertEqual(self.run_cli(), 2)
+        self.assertEqual(self.run_cli("--artifact-check", "skip"), 0)
+        self.assertEqual(self.run_cli("--artifact-check", "skip", "--phase", "11"), 2)
+
+    def test_memory_uses_same_sample_for_five_role_peak(self):
+        values = [{role: 10 * (i == index) + 1 for i, role in enumerate(ROLES)}
+                  for index in range(len(ROLES))]
+        result = memory_metrics([{"bytes": sample} for sample in values], self.artifact)
+        self.assertEqual(result["peak_always_on_bytes"], 15)
+        self.assertEqual(sum(result["peak_by_role_bytes"].values()), 55)
+        self.assertEqual(memory_bytes("9.5MiB / 2GiB"), 9_961_472)
+
+    def test_smoke_cli_publishes_repeatable_schema_but_cannot_claim_gate(self):
+        root = Path(__file__).resolve().parents[2]
+        fixture = self.directory / "fixture"
+        script = """
+import sys
+from simulator.cli import main
+sys.exit(main(['--seed','42','--events','420','--dirty-rate','.04','--late-rate','.10',
+               '--base-time','2026-12-03T13:42:00Z','--output',sys.argv[1]]))
+"""
+        # The host comparator has no Python dependencies; only simulator's HTTP path imports requests.
+        subprocess.run([sys.executable, "-c", script, str(fixture / "events.jsonl")],
+                       env={"PYTHONPATH": str(root / "tools/simulator/src")}, check=True)
+        cmd = [str(root / "benchmarks/collect_baseline.sh"), "--release", "paired", "--suite", "core",
+               "--fixture", str(fixture), "--out", str(self.directory), "--smoke"]
+        subprocess.run(cmd, check=True)
+        first = self.paths["v1"].read_bytes()
+        subprocess.run(cmd, check=True)
+        self.assertEqual(first, self.paths["v1"].read_bytes())
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["--baseline", str(self.paths["v1"]), "--candidate", str(self.paths["v2"]),
+                                   "--phase", "7", "--out", str(self.markdown)]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

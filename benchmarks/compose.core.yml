@@ -1,0 +1,93 @@
+# This file is used with a fresh Compose project and an empty --env-file.
+services:
+  mongodb:
+    image: ${BENCH_MONGO_IMAGE:-mongo:7}
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.5", "--oplogSize", "64"]
+    mem_limit: 1024m
+    cpus: 2
+    volumes:
+      - mongo_data:/data/db
+      - mongo_config:/data/configdb
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)"]
+      interval: 1s
+      timeout: 3s
+      retries: 45
+  mongo-init:
+    image: ${BENCH_MONGO_IMAGE:-mongo:7}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      MONGO_DB: ${BENCH_DB:-clickstream_regression}
+    volumes:
+      - ${BENCH_SOURCE:-..}/infra/mongo:/scripts:ro
+    entrypoint: ["bash", "/scripts/init-rs.sh"]
+    mem_limit: 256m
+    cpus: 0.5
+  redis:
+    image: ${BENCH_REDIS_IMAGE:-redis:7-alpine}
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    mem_limit: 384m
+    cpus: 1
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  ingestion-serving-api:
+    image: ${BENCH_API_IMAGE:-polyglot-clickstream-api:latest}
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/${BENCH_DB:-clickstream_regression}?replicaSet=rs0&serverSelectionTimeoutMS=2000&connectTimeoutMS=2000&socketTimeoutMS=3000
+      APP_REDIS_ENABLED: "true"
+      APP_RATE_LIMIT_ENABLED: "false"
+      APP_ABANDON_WORKER_ENABLED: "false"
+      REDIS_KEY_PREFIX: "bench:"
+      JAVA_OPTS: ${BENCH_JAVA_OPTS:--Xms128m -Xmx384m -XX:+UseG1GC}
+      JAVA_TOOL_OPTIONS: "-Xlog:gc -Djdk.tracePinnedThreads=short"
+    volumes:
+      - ${BENCH_JAR:-/dev/null}:/app/app.jar:ro
+    ports:
+      - "127.0.0.1::8080"
+    mem_limit: 768m
+    cpus: 2
+  cdc-hot-consumer:
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    image: ${BENCH_CDC_IMAGE:-polyglot-cdc-consumers:latest}
+    entrypoint: ["python", "-m", "cdc.hot_consumer"]
+    environment: &cdc
+      MONGO_DB: ${BENCH_DB:-clickstream_regression}
+      MONGO_URI: mongodb://mongodb:27017/${BENCH_DB:-clickstream_regression}?replicaSet=rs0&serverSelectionTimeoutMS=2000
+      REDIS_KEY_PREFIX: "bench:"
+      PYTHONPATH: /bench-src
+    volumes:
+      - ${BENCH_SOURCE:-..}/services/cdc-consumers/src:/bench-src:ro
+    mem_limit: 256m
+    cpus: 1
+  cdc-cold-consumer:
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    image: ${BENCH_CDC_IMAGE:-polyglot-cdc-consumers:latest}
+    entrypoint: ["python", "-m", "cdc.cold_consumer"]
+    environment:
+      <<: *cdc
+      BRONZE_DIR: /data/lake/bronze
+      COLD_FLUSH_INTERVAL_SEC: "1"
+    volumes:
+      - ${BENCH_SOURCE:-..}/services/cdc-consumers/src:/bench-src:ro
+      - ${BENCH_LAKE:-/dev/null}:/data/lake
+    mem_limit: 256m
+    cpus: 1
+
+volumes:
+  mongo_data:
+  mongo_config:
+  redis_data:
