@@ -300,10 +300,15 @@ def compare(base, candidate, phase):
     if phase >= 9:
         require(all(run["ml"] is not None and run["ml"]["score_latency"]["samples"] > 0
                     for run in candidate["core"]["runs"]), "Missing ML latency samples")
+        require(all(old["duckdb"]["total_searches"] == new["duckdb"]["total_searches"] == 26
+                    and old["duckdb"]["zero_result_searches"] == 3
+                    for old, new in zip(base["core"]["runs"], candidate["core"]["runs"], strict=True)),
+                "Phase 9 requires the matched historical 3/26 baseline and unchanged denominator")
         checks.extend([
             metric("core", "ml.score_latency.p95_ms", "ms", limit=20, required=True),
             metric("core", "ml.score_error_rate", "%", limit=0, inclusive=True, required=True),
             metric("core", "duckdb.no_result_rate", "%", target=20, required=True),
+            metric("core", "duckdb.zero_result_searches", "mục", limit=2, inclusive=True, required=True),
         ])
     if phase >= 10:
         checks.extend([
@@ -324,6 +329,42 @@ def compare(base, candidate, phase):
     return all(checks), rows
 
 
+def phase9_evidence(base, candidate, base_dir, candidate_dir):
+    def artifact(directory, reference):
+        return json.loads((directory / reference["path"]).read_bytes())
+
+    worst_delta, pit_errors, heldout = 0, 0, []
+    for old, new in zip(base["core"]["runs"], candidate["core"]["runs"], strict=True):
+        score = artifact(candidate_dir, new["ml"]["score_contract"])
+        delta = score["model"]["max_probability_delta"]
+        discrepancies = score["pit_exact_discrepancies"]
+        require(type(delta) in (float, int) and math.isfinite(delta) and delta >= 0
+                and type(score["pit_probes"]) is int and score["pit_probes"] > 0
+                and type(discrepancies) is int and discrepancies >= 0, "Invalid ONNX or PIT evidence")
+        worst_delta = max(delta, worst_delta)
+        pit_errors += discrepancies
+        left = artifact(base_dir, old["duckdb"]["summary"])["paired_search"]
+        right = artifact(candidate_dir, new["duckdb"]["summary"])["paired_search"]
+        for name in ("historical", "held_out"):
+            events = [report[name]["events"] for report in (left, right)]
+            require(events[0] and [e["keyword"] for e in events[0]] == [e["keyword"] for e in events[1]],
+                    f"Phase 9 {name} search queries differ across releases")
+            measurements = [(len(side), sum(e["result_count"] == 0 for e in side)) for side in events]
+            if name == "historical":
+                require(measurements == [(run["duckdb"]["total_searches"], run["duckdb"]["zero_result_searches"])
+                                         for run in (old, new)], "Search counts do not match the original lookups")
+            else:
+                require(measurements[0][1] > 0, "Held-out fixture needs baseline zero-result queries")
+                heldout.append(100 * (1 - measurements[1][1] / measurements[0][1]))
+    checks = (worst_delta <= .0001, pit_errors == 0, median(heldout) >= 20)
+    rows = [
+        ("core", "ONNX max probability delta", "", "—", f"{worst_delta:.8g}", "N/A", "≤ 0.0001", "PASS" if checks[0] else "FAIL"),
+        ("core", "PIT/Redis exact discrepancies", "", "—", str(pit_errors), "N/A", "0", "PASS" if checks[1] else "FAIL"),
+        ("core", "Held-out search", "%", "—", "—", f"{median(heldout):+.2f}%", "≥ 20%", "PASS" if checks[2] else "FAIL"),
+    ]
+    return all(checks), rows
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True)
@@ -338,6 +379,10 @@ def main(argv=None):
         candidate = read(args.candidate, "v2", strict)
         match(base, candidate)
         passed, rows = compare(base, candidate, args.phase)
+        if strict and args.phase >= 9:
+            evidence_ok, checks = phase9_evidence(base, candidate, args.baseline.parent, args.candidate.parent)
+            passed = passed and evidence_ok
+            rows.extend(checks)
         header = ["Suite", "Chỉ số", "Đơn vị", "V1", "V2", "Cải thiện %", "Ngưỡng", "PASS/FAIL"]
         lines = [f"# Phase {args.phase} · {'PASS' if passed else 'FAIL'}", "",
                  f"- V1 SHA-256 `{sha256(args.baseline)}`", f"- V2 SHA-256 `{sha256(args.candidate)}`",
@@ -348,7 +393,7 @@ def main(argv=None):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return 0 if passed else 1
-    except (OSError, ValueError, OverflowError) as error:
+    except (OSError, ValueError, OverflowError, KeyError, TypeError) as error:
         print(f"Comparison unavailable: {error}", file=sys.stderr)
         return 2
 

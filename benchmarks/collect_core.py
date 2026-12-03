@@ -23,6 +23,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from compare_releases import ROLES, ROUTES, require, sha256, utc, validate
+from phase9 import development_candidates, score_measurement, search_evidence, service_normalizer
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = {
@@ -44,6 +45,8 @@ TRENDS = dict(zip(ROUTES, ("single_ingest_duration_ms", "batch_ingest_duration_m
 REFS = {"v1": "v1.0.0", "v2": "release/v2.0"}
 TOKENS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
 MIB = 1024 ** 2
+SEARCH_FIXTURE = Path(__file__).parent / "fixtures/phase9/search.json"
+ML_IMAGE = "polyglot-ml-inference:latest"
 
 
 def encoded(value):
@@ -167,7 +170,7 @@ def fixture(directory, smoke, phase=7):
                    "dirty_bronze_rows": len(dirty), "exact_parity": True, "corpus_duplicate_rows": len(duplicate)},
         "fixture_manifest_sha256": sha256(metadata),
     }
-    if phase == 8:
+    if phase >= 8:
         plan["lake_replay"] = lake_replay_fixture(anchor)
     workload = {key: manifest[key] for key in ("seed", "events", "dirty_rate", "late_rate", "base_time", "dataset_sha256")}
     sys.path.insert(0, str(ROOT / "tools/simulator/src"))
@@ -179,6 +182,11 @@ def fixture(directory, smoke, phase=7):
         catalog_sha256=digest([{**item, "price": str(item["price"])} for item in CATALOG]),
         mixed_vus=8, batch_vus=2, batch_size=50, warmup_seconds=2, request_timeout_ms=5000,
     )
+    if phase == 9:
+        search = json.loads(SEARCH_FIXTURE.read_bytes())
+        plan["search_fixture"] = search
+        workload.update(plan_sha256=digest(plan), catalog_sha256=digest(search["catalog"]),
+                        search_queries_sha256=digest([search["historical"], search["held_out"]]))
     return plan, workload, [rows[i] for i in sorted(dirty)]
 
 
@@ -239,11 +247,12 @@ def metrics_from_k6(raw, deliveries, wall, artifact):
 
 
 class Collection:
-    def __init__(self, source, scratch, evidence, output, release, images, smoke, phase=7):
+    def __init__(self, source, scratch, evidence, output, release, images, smoke, phase=7, model_dir=None):
         self.source, self.scratch, self.evidence, self.output = source, scratch, evidence, output
         self.release, self.images, self.smoke = release, images, smoke
         self.phase = phase
-        self.iceberg = phase == 8 and release == "v2"
+        self.iceberg = phase >= 8 and release == "v2"
+        self.model_dir = model_dir
         self.project = f"phase{phase}-{uuid.uuid4().hex[:12]}"
         self.db = self.project.replace("-", "_")
         self.network = f"{self.project}_default"
@@ -362,6 +371,10 @@ class Collection:
             args = ("--storage", "iceberg", *args)
             if spark and not ({"compact", "dlq-replay"} & set(args)):
                 args = (*args, "--archive-index", "/data/lake/bronze-index.json")
+        if not spark and "pit-dataset" in args:
+            options += ("-v", f"{self.evidence}:/evidence")
+        if spark:
+            options += ("--tmpfs", "/tmp:rw,exec,size=384m")
         if spark and self.release == "v2":
             options += ("-v", f"{self.source / package / 'contracts'}:/app/contracts:ro")
         disk("/")
@@ -376,6 +389,66 @@ class Collection:
         with (self.evidence / f"{kind}.log").open("a") as stream:
             stream.write(result.stderr)
         return json.loads(result.stdout), elapsed
+
+    def pit_probe(self, plan, parity):
+        snapshot = json.loads((self.lake / "iceberg/generation.json").read_bytes())["tables"]["events"]["snapshot_id"]
+        anchors = [{"anchor_event_id": f"pit_probe_{i}", "user_id": user, "product_id": product, "as_of": plan["anchor"]}
+                   for i, (user, product) in enumerate((u, p) for u in plan["users"] for p in plan["products"])]
+        (self.lake / "pit-anchors.jsonl").write_bytes(b"".join(map(encoded, anchors)))
+        info, _ = self.etl("duckdb", "--mode", "pit-dataset", "--snapshot-id", str(snapshot),
+                           "--anchors", "/data/lake/pit-anchors.jsonl", "--output", "/evidence/pit-probe.jsonl")
+        rows = [json.loads(line) for line in (self.evidence / "pit-probe.jsonl").read_bytes().splitlines()]
+        users = {item["user_id"]: item["online"] for item in parity["user_checks"]}
+        products = {item["product_id"]: item["online"] for item in parity["product_checks"]}
+        mismatch = sum(any(abs(row[key] - value) > 0.0001 for key, value in
+                           (users[row["user_id"]] | products[row["product_id"]]).items()) for row in rows)
+        require(info["rows"] == len(rows) == len(anchors) and mismatch == 0, "PIT/Redis parity differs")
+        return {"pit_exact_discrepancies": mismatch, "pit_probes": len(rows), "pit_snapshot_id": snapshot,
+                "pit_manifest": info}
+
+    def phase9_run(self, plan, pit):
+        fixture = plan["search_fixture"]
+        if not self.iceberg:
+            return None, search_evidence(fixture)
+        disk("/")
+        self.call("start", "--wait", "mongodb", "redis")
+        self.call("start", "ingestion-serving-api")
+        hport = self.call("port", "ingestion-serving-api", "8080").split(":")[-1]
+        self.api = f"http://127.0.0.1:{hport}"
+        def api_ready():
+            try:
+                return json.loads(self.http("/actuator/health"))["status"] == "UP"
+            except (OSError, ValueError):
+                return False
+
+        wait_for(api_ready, 55, "API before ML")
+        name = f"{self.project}-ml"
+        self.one_shot.add(name)
+        shell("docker", "run", "--detach", "--name", name, "--pull=never", "--network", self.network,
+              "--memory", "256m", "--cpus", "1", "-p", "127.0.0.1::8000",
+              "--user", f"{os.getuid()}:{os.getgid()}",
+              "-v", f"{self.model_dir}:/models:ro", "-v", f"{self.evidence}:/evidence:ro", self.images["ml"])
+        port = shell("docker", "port", name, "8000/tcp").stdout.strip().split(":")[-1]
+        base = f"http://127.0.0.1:{port}"
+
+        def ready():
+            try:
+                with urlopen(f"{base}/health", timeout=1) as response:
+                    return json.load(response)["status"] == "ok"
+            except (OSError, ValueError):
+                return False
+
+        wait_for(ready, 25, "ML inference")
+        write(self.evidence / "search-candidates.json", development_candidates(fixture))
+        write(self.evidence / "search-approval.json", fixture["approved"])
+        shell("docker", "exec", name, "python", "-m", "ml_inference.search", "publish",
+              "--candidates", "/evidence/search-candidates.json", "--approved", "/evidence/search-approval.json")
+        search = search_evidence(fixture, service_normalizer(base))
+        result = score_measurement(base, plan["users"], plan["products"])
+        model = json.loads((self.model_dir / "manifest.json").read_bytes())
+        contract = self.artifact(write(self.evidence / "ml-score.json", {**result, **pit, "model": model}))
+        return {"score_latency": result["score_latency"], "score_error_rate": result["score_error_rate"],
+                "score_contract": contract}, search
 
     def run(self, index, plan, dirty, provenance):
         started = now()
@@ -457,14 +530,14 @@ class Collection:
         # the measured and dirty increment using a second partition that excludes warm-up rows.
         self.call("stop", *ROLES)
         archive = self.lake / "bronze"
-        archive.rename((self.evidence if self.phase == 8 else self.lake) / "bronze-cdc-raw")
+        archive.rename((self.evidence if self.phase >= 8 else self.lake) / "bronze-cdc-raw")
         warm_day = ((datetime.fromisoformat(anchor) - timedelta(days=1)).date().isoformat()
-                    if self.phase == 8 else anchor[:10])
+                    if self.phase >= 8 else anchor[:10])
         warm_part = archive / f"ingest_date={warm_day}"
         warm_part.mkdir(parents=True)
         warm_batch = [bronze[id] for id in sorted(warm_ids)]
         clean = [bronze[id] for id in sorted(accepted & bronze.keys())]
-        if self.phase == 8:
+        if self.phase >= 8:
             # Keep live CDC timestamps in raw evidence and use a shared anchor for paired lake inputs.
             warm_batch = canonical_bronze(warm_batch, anchor)
             clean = canonical_bronze(clean, anchor)
@@ -475,7 +548,7 @@ class Collection:
         self.artifact(write(self.evidence / "spark-initial.json", initial))
         # Iceberg checkpoints an immutable archive. Preserve warm Bronze on both Phase 8 sides
         # and select the increment below with a distinct, matched ingest partition.
-        if self.phase == 8:
+        if self.phase >= 8:
             warm_part = archive / f"ingest_date={anchor[:10]}"
             warm_part.mkdir()
         else:
@@ -521,6 +594,7 @@ class Collection:
         wait_for(ready, 55, "API after Spark")
         full, _ = self.etl("duckdb", "--mode", "all", "--as-of", anchor, "--users", *plan["users"],
                            "--products", *plan["products"], "--limit", str(min(50, max(10, len(plan["products"])))))
+        pit = self.pit_probe(plan, full["feature_parity"]) if self.iceberg and self.phase == 9 else None
         if self.iceberg:
             self.call("stop", "ingestion-serving-api", "mongodb", "redis")
             replay, _ = self.etl("spark", "dlq-replay", "--contract-version", "1.0",
@@ -541,9 +615,19 @@ class Collection:
             spark["recovered_rows"] = len(recovered)
             spark["recovery_rate"] = len(recovered) / len(expected)
         spark["summary"] = self.artifact(write(self.evidence / "spark.json", summary))
-        if self.phase == 8:
+        if self.phase >= 8:
             write(self.evidence / "cutover.json", full["olap_summary"])
+        ml = None
         search = full["olap_summary"]["search_no_result_rate"]
+        if self.phase == 9:
+            ml, paired_search = self.phase9_run(plan, pit)
+            write(self.evidence / "search-paired.json", paired_search)
+            counted = shell("docker", "run", "--rm", "--pull=never", "--network=none", "--memory", "256m",
+                            "--cpus", "1", "--entrypoint", "python", "-v", f"{self.evidence}:/evidence:ro",
+                            "-v", f"{ROOT / 'analytics/duckdb/src'}:/app/src:ro", self.images["duckdb"],
+                            "-m", "analytics.search_evidence", "/evidence/search-paired.json").stdout
+            search = json.loads(counted)["historical"]
+            full["olap_summary"]["paired_search"] = paired_search
         parity = full["feature_parity"]
         by_product = {item["product_id"]: item for item in parity["trending_comparison"]["items"]}
         deltas = []
@@ -564,7 +648,7 @@ class Collection:
                     summary=self.artifact(write(self.evidence / "duckdb-summary.json", full["olap_summary"])),
                     parity=self.artifact(write(self.evidence / "duckdb-parity.json", parity)))
         return dict(index=index, started_at=started, k6=mixed, k6_batch_slo=batch, spark=spark,
-                    duckdb=duck, memory=memory, cdc=cdc, ml=None, chaos=None)
+                    duckdb=duck, memory=memory, cdc=cdc, ml=ml, chaos=None)
 
     def close(self):
         try:
@@ -615,7 +699,8 @@ def main(argv=None):
     parser.add_argument("--suite", choices=["core"], required=True)
     parser.add_argument("--fixture", type=Path, required=True, help="Directory with events.jsonl and events.manifest.json")
     parser.add_argument("--out", type=Path, required=True, help="JSON file, or directory for --release paired")
-    parser.add_argument("--phase", type=int, choices=(7, 8), default=7)
+    parser.add_argument("--phase", type=int, choices=(7, 8, 9), default=7)
+    parser.add_argument("--model-dir", type=Path, help="Exported PIT-trained model bundle for Phase 9")
     parser.add_argument("--runs", type=int, default=3, help="Number of runs per release (minimum 3)")
     parser.add_argument("--smoke", action="store_true", help="Write deterministic schema-only evidence without Docker")
     args = parser.parse_args(argv)
@@ -651,11 +736,19 @@ def main(argv=None):
         require(abs(epoch_ms(now()) - epoch_ms(plan["anchor"])) < 20 * 60 * 1000,
                 "Live benchmark fixture anchor must be within the current 20-minute window")
         # A compact matched Phase 8 fixture uses prebuilt images and one isolated stack at a time.
-        disk("/", 1650 if args.phase == 8 and workload["events"] <= 1500 else 1800)
+        disk("/", 1650 if args.phase >= 8 and workload["events"] <= 1500 else 1800)
         disk(directory, 600)
         docker_version = shell("docker", "version", "--format", "{{.Server.Version}}", timeout=15).stdout.strip()
         images = {role: shell("docker", "image", "inspect", "--format", "{{.Id}}", image, timeout=15).stdout.strip()
                   for role, image in IMAGES.items()}
+        if args.phase == 9:
+            images["ml"] = shell("docker", "image", "inspect", "--format", "{{.Id}}", ML_IMAGE, timeout=15).stdout.strip()
+            if "v2" in releases:
+                require(args.model_dir is not None, "Phase 9 v2 requires --model-dir")
+                args.model_dir = args.model_dir.resolve()
+                model = json.loads((args.model_dir / "manifest.json").read_bytes())
+                require(sha256(args.model_dir / "model.onnx") == model["sha256"]
+                        and 0 <= model["max_probability_delta"] <= 0.0001, "Model digest or ONNX parity is invalid")
         try:
             available = int(re.search(r"(?m)^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
             require(available >= 3968 * MIB, "Core needs 3968 MiB available RAM for its largest stage plus 1 GiB reserve")
@@ -703,6 +796,8 @@ def main(argv=None):
                 jar = next((project / "target").glob("*.jar"))
                 jar.rename(project / "target/benchmark.jar")
                 image_names = ("api", "cdc", "spark", "duckdb", "mongodb", "redis")
+                if args.phase == 9 and release == "v2":
+                    image_names += ("ml",)
                 provenance[release] = {"source_sha256": source_sha, "jar_sha256": sha256(project / "target/benchmark.jar"),
                                        "harness_js_sha256": sha256(script_path),
                                        "plan_sha256": sha256(plan_path),
@@ -717,13 +812,13 @@ def main(argv=None):
                     disk("/", 900)
                     evidence = rawdir / f"{release}-{index}"
                     evidence.mkdir()
-                    collectors = Collection(temp / release, temp, evidence, paths[release], release, images, False, args.phase)
+                    collectors = Collection(temp / release, temp, evidence, paths[release], release, images, False, args.phase, args.model_dir)
                     try:
                         run = collectors.run(index, plan, dirty, provenance[release])
                         results[release]["suites"][0]["runs"].append(run)
                     finally:
                         collectors.close()
-                if args.phase == 8 and len(releases) == 2:
+                if args.phase >= 8 and len(releases) == 2:
                     inputs = [sha256(rawdir / f"{release}-{index}" / "bronze-inputs.json") for release in releases]
                     require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
                     reports = [json.loads((rawdir / f"{release}-{index}" / "cutover.json").read_bytes())

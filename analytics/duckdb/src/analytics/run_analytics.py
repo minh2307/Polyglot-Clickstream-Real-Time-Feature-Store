@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from pathlib import Path
 import sys
 from typing import Optional
 
@@ -9,6 +10,7 @@ from .config import AnalyticsConfig, parse_utc_as_of
 from .connection import create_duckdb_connection
 from .iceberg import load_iceberg, published_tables
 from .feature_parity import verify_feature_parity
+from .pit_dataset import write_dataset
 from .olap_queries import (
     query_conversion_funnel_summary,
     query_search_no_result_rate,
@@ -20,13 +22,20 @@ from .olap_queries import (
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run DuckDB OLAP Analytics & Parity Verification")
     parser.add_argument("--storage", choices=("parquet", "iceberg"), default="parquet")
-    parser.add_argument("--mode", choices=["summary", "parity", "all"], default="summary")
+    parser.add_argument("--mode", choices=["summary", "parity", "all", "pit-dataset"], default="summary")
     parser.add_argument("--as-of", default=None, help="Explicit ISO-8601 UTC timestamp")
     parser.add_argument("--users", nargs="*", default=[], help="User IDs for exact feature parity verification")
     parser.add_argument("--products", nargs="*", default=[], help="Product IDs for exact feature parity verification")
     parser.add_argument("--api-base-url", default=None, help="Override Online Serving API base URL")
     parser.add_argument("--limit", type=int, default=10, help="Top N limit for trending and summary tables")
-    return parser.parse_args(argv)
+    parser.add_argument("--snapshot-id", type=int)
+    parser.add_argument("--anchors", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--label-through", help="UTC observation cutoff for labels derived from Silver")
+    args = parser.parse_args(argv)
+    if args.mode == "pit-dataset" and not all((args.snapshot_id, args.anchors, args.output)):
+        parser.error("pit-dataset requires --snapshot-id, --anchors and --output")
+    return args
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -39,6 +48,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     exit_code = 0
 
     try:
+        if args.mode == "pit-dataset":
+            print(json.dumps(write_dataset(conn, cfg.lake_dir, args.snapshot_id, args.anchors,
+                                           args.output, args.label_through)))
+            return 0
         silver, funnel = cfg.silver_events_dir, cfg.gold_funnel_dir
         if args.storage == "iceberg":
             load_iceberg(conn)

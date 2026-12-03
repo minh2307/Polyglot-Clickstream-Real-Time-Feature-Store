@@ -113,3 +113,41 @@ python3 benchmarks/compare_releases.py --phase 8 \
 The incremental runtime includes Spark startup and generation publication. Active-file metrics use
 the compacted snapshot before replay. Total lake bytes include history and metadata. Recovery uses
 the labeled Bronze fixtures and checks recovered event IDs, order revenue, and cart cycles.
+
+## 4. Phase 9 point-in-time data, scoring and search recovery
+
+The analytics profile reads a pinned published Silver snapshot. Put a CSV or JSONL anchor file
+under the directory mounted at `/artifacts`. Its fields are `anchor_event_id`, `user_id`,
+`product_id`, `as_of`, and optional paired `label` and `label_available_at`. Use
+`--label-through` to derive training labels from observed closes in the same Silver cart cycle.
+The builder leaves unresolved cycles unlabeled and writes the pinned snapshot and both input and
+output checksums beside the dataset. The training split uses anchor times and admits only labels
+available before the split to the training set.
+
+```bash
+docker compose --profile analytics run --rm duckdb-analytics --mode pit-dataset \
+  --snapshot-id "$SNAPSHOT_ID" --anchors /artifacts/anchors.csv --output /artifacts/pit.jsonl \
+  --label-through "$LABEL_CUTOFF_UTC"
+docker compose --profile ml run --rm ml-training --dataset /artifacts/pit.jsonl \
+  --output /artifacts/model --model-version model-v1
+docker compose --profile ml up -d ml-inference
+```
+
+Set `ML_ARTIFACT_DIR` and `ML_MODEL_DIR` to choose different host paths. The inference service
+validates the ONNX bundle on startup. It calls the two v1 feature endpoints with one timestamp
+and uses the stack's API key when configured. The internal service listens on port 8000.
+
+For search recovery, save the DuckDB summary with `top_zero_result_keywords` in the artifact
+directory. The offline approval file contains `mapping_version` and a `mappings` object with
+one-way source-to-target entries. Publish or roll back against the intended Redis namespace.
+
+```bash
+docker compose --profile ml run --rm -v "${ML_ARTIFACT_DIR:-./data/ml}:/artifacts:ro" ml-inference \
+  python -m ml_inference.search publish --candidates /artifacts/summary.json --approved /artifacts/approved.json
+docker compose --profile ml run --rm ml-inference python -m ml_inference.search rollback mapping-v1
+```
+
+For the paired benchmark, pass `--phase 9 --model-dir /path/to/model` to the baseline collector
+and use `compare_releases.py --phase 9`. The benchmark records the model parity and PIT/Redis
+probe, full HTTP score latencies, and catalog lookup results for the historical and held-out
+queries. Search telemetry keeps the original keyword and the result count from the actual lookup.

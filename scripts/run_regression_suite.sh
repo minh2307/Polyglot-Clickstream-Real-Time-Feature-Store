@@ -56,11 +56,17 @@ docker run --rm --network "$NET_NAME" \
   -e REDIS_HOST=redis -e REDIS_PORT=6379 \
   --entrypoint pytest polyglot-cdc-consumers:latest -v /app/tests/
 
+"${compose[@]}" down --volumes --remove-orphans
+
 echo "=== [3/5] PySpark ETL (4+ tests) ==="
-docker run --rm --pull never --network none --entrypoint pytest -m 2048m --cpus 4.0 \
-  --user "$(id -u):$(id -g)" -e PHASE8_FIXTURE_LAKE=/data/lake \
-  -v "$PHASE8_FIXTURE:/data/lake" \
-  polyglot-spark-etl:latest -v -p no:cacheprovider tests/
+# A fresh JVM per test file releases Spark's local copies of the offline JAR.
+for suite in pipelines/spark-etl/tests/test_*.py; do
+  docker run --rm --pull never --network none --entrypoint pytest -m 2048m --cpus 4.0 \
+    --user "$(id -u):$(id -g)" -e PHASE8_FIXTURE_LAKE=/data/lake \
+    --tmpfs /tmp:rw,exec,size=384m \
+    -v "$PHASE8_FIXTURE:/data/lake" \
+    polyglot-spark-etl:latest -v -p no:cacheprovider "tests/${suite##*/}"
+done
 
 echo "=== [4/5] DuckDB Analytics & Parity (3+ tests) ==="
 docker run --rm --entrypoint pytest -m 512m \
@@ -76,6 +82,13 @@ echo "=== [5/5] Simulator (1+ tests) ==="
 docker run --rm --entrypoint pytest -m 256m \
   -v "$(pwd)/tools/simulator:/app" -w /app \
   polyglot-simulator:latest -v tests/
+
+echo "=== Phase 9 offline training, scoring and search recovery ==="
+"${compose[@]}" up -d --pull never --wait redis
+docker run --rm --pull never --network none --entrypoint python -m 256m --cpus 1.0 \
+  polyglot-ml-inference:latest -c 'import importlib.util; assert importlib.util.find_spec("lightgbm") is None'
+docker run --rm --pull never --network "$NET_NAME" --entrypoint pytest -m 512m --cpus 2.0 \
+  -e SEARCH_REDIS_URL=redis://redis:6379/9 polyglot-ml-training:latest -v -p no:cacheprovider tests/
 
 echo "=== Benchmark harness tests ==="
 python3 -m unittest discover -s benchmarks/tests -v

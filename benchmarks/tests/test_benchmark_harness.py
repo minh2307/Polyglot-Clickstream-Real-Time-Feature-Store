@@ -97,6 +97,45 @@ class BenchmarkTests(unittest.TestCase):
         self.runs()[0]["spark"].update(eligible_replay_rows=0, recovered_rows=0, recovery_rate=None)
         self.assertEqual(self.run_cli("--phase", "8"), 2)
 
+    def test_phase9_requires_matched_denominator_and_reports_ml_and_search(self):
+        from phase9 import search_evidence
+
+        path = Path(__file__).resolve().parents[1] / "fixtures/phase9/search.json"
+        fixture = json.loads(path.read_text())
+        from unicodedata import normalize
+
+        def corrected(q):
+            text = " ".join(normalize("NFKC", q).lower().split())
+            return fixture["approved"]["mappings"].get(text, text)
+
+        for release in self.paths:
+            candidate = release == "v2"
+            search = search_evidence(fixture, corrected if candidate else None)
+            summary_file = self.directory / f"{release}-olap.json"
+            summary_file.write_text(json.dumps({"paired_search": search}))
+            score_file = self.directory / "phase9-score.json"
+            score_file.write_text(json.dumps({"pit_probes": 10, "pit_exact_discrepancies": 0,
+                                              "model": {"max_probability_delta": .000001}}))
+            for run in self.runs(release):
+                run["spark"].update(incremental_runtime_ms=80 if candidate else 100,
+                                    small_active_data_file_count=7 if candidate else 10,
+                                    active_data_bytes=95 if candidate else 100, eligible_replay_rows=10,
+                                    recovered_rows=10 if candidate else 0, recovery_rate=1 if candidate else 0)
+                zero = search["historical"]["zero_result_searches"]
+                run["duckdb"].update(total_searches=26, zero_result_searches=zero, no_result_rate=zero / 26,
+                                    summary={"path": summary_file.name, "sha256": sha256(summary_file)})
+                if candidate:
+                    run["ml"] = {"score_latency": {"samples": 10, "p50_ms": 5, "p95_ms": 10, "p99_ms": 12},
+                                 "score_error_rate": 0, "score_contract": {"path": score_file.name, "sha256": sha256(score_file)}}
+        self.assertEqual(self.run_cli("--phase", "9"), 0)
+        report = self.markdown.read_text()
+        for text in ("ONNX max probability delta", "PIT/Redis exact discrepancies", "+66.67%", "+60.00%"):
+            self.assertIn(text, report)
+        self.runs()[0]["ml"]["score_latency"].update(p95_ms=20, p99_ms=20)
+        self.assertEqual(self.run_cli("--phase", "9"), 1)
+        self.runs()[0]["duckdb"].update(total_searches=25, zero_result_searches=1, no_result_rate=1 / 25)
+        self.assertEqual(self.run_cli("--phase", "9"), 2)
+
     def test_uses_median_and_does_not_relax_required_kpis(self):
         self.runs()[0]["k6"]["batch_ingest"].update(p95_ms=99, p99_ms=102)
         self.assertEqual(self.run_cli(), 0)

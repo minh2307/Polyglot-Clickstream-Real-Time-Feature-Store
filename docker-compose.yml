@@ -234,11 +234,43 @@ services:
       AS_OF_TS: ${AS_OF_TS:-}
     volumes:
       - ./data/lake:/data/lake:ro
+      - ${ML_ARTIFACT_DIR:-./data/ml}:/artifacts
     mem_limit: 1024m
     cpus: "2.0"
     restart: "no"
     networks:
       - clickstream-net
+
+  ml-inference:
+    build:
+      context: ./services/ml-inference
+      target: runtime
+    image: polyglot-ml-inference:latest
+    profiles: ["ml"]
+    environment:
+      API_BASE_URL: http://ingestion-serving-api:8080
+      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-}
+      SEARCH_REDIS_URL: ${SEARCH_REDIS_URL:-redis://redis:6379/0}
+    volumes:
+      - ${ML_MODEL_DIR:-./data/ml/model}:/models:ro
+    mem_limit: 256m
+    cpus: "1.0"
+    networks:
+      - clickstream-net
+
+  ml-training:
+    build:
+      context: ./services/ml-inference
+      target: training
+    image: polyglot-ml-training:latest
+    profiles: ["ml"]
+    entrypoint: ["python", "-m", "ml_inference.train"]
+    command: ["--help"]
+    volumes:
+      - ${ML_ARTIFACT_DIR:-./data/ml}:/artifacts
+    mem_limit: 512m
+    cpus: "2.0"
+    network_mode: none
 
   simulator:
     build:

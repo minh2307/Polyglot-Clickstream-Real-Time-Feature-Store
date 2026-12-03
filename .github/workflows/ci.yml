@@ -43,8 +43,10 @@ jobs:
           docker build -t polyglot-spark-etl:latest pipelines/spark-etl
           docker build -t polyglot-duckdb-analytics:latest analytics/duckdb
           docker build -t polyglot-simulator:latest tools/simulator
+          docker build -t polyglot-ml-inference:latest services/ml-inference
+          docker build --target training -t polyglot-ml-training:latest services/ml-inference
 
-      - name: Run regression and offline Iceberg snapshot suites
+      - name: Run regression, PIT, ML and search suites
         run: |
           mkdir -p "$HOME/.m2"
           # Share the runner cache with the named volume used by the regression script.
