@@ -15,27 +15,27 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN pip install --no-cache-dir pymongo==4.10.1
 
-RUN mkdir -p /opt/iceberg && python3 -c '
-import hashlib, pathlib, time, urllib.request
-url = "https://repo.maven.apache.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.10.0/iceberg-spark-runtime-3.5_2.12-1.10.0.jar"
-expected = "70f9471870b2d456167d703c829f098a446b86bb1379eee338c0efa03a341026"
-dest = pathlib.Path("/opt/iceberg/iceberg-spark-runtime-1.10.0.jar")
-for attempt in range(1, 6):
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "polyglot-docker-build/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read()
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != expected:
-            raise ValueError(f"SHA-256 mismatch: {actual} != {expected}")
-        dest.write_bytes(data)
-        dest.chmod(0o644)
-        break
-    except Exception as exc:
-        if attempt == 5:
-            raise
-        time.sleep(2 ** attempt)
-'
+RUN mkdir -p /opt/iceberg && printf '%s\n' \
+    'import hashlib, pathlib, time, urllib.request' \
+    'url = "https://repo.maven.apache.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.10.0/iceberg-spark-runtime-3.5_2.12-1.10.0.jar"' \
+    'expected = "70f9471870b2d456167d703c829f098a446b86bb1379eee338c0efa03a341026"' \
+    'dest = pathlib.Path("/opt/iceberg/iceberg-spark-runtime-1.10.0.jar")' \
+    'for attempt in range(1, 6):' \
+    '    try:' \
+    '        req = urllib.request.Request(url, headers={"User-Agent": "polyglot-docker-build/1.0"})' \
+    '        with urllib.request.urlopen(req, timeout=60) as resp:' \
+    '            data = resp.read()' \
+    '        actual = hashlib.sha256(data).hexdigest()' \
+    '        if actual != expected:' \
+    '            raise ValueError(f"SHA-256 mismatch: {actual} != {expected}")' \
+    '        dest.write_bytes(data)' \
+    '        dest.chmod(0o644)' \
+    '        break' \
+    '    except Exception:' \
+    '        if attempt == 5:' \
+    '            raise' \
+    '        time.sleep(2 ** attempt)' \
+    | python3 -
 
 COPY src ./src
 COPY contracts ./contracts
