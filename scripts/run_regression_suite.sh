@@ -64,7 +64,7 @@ for suite in pipelines/spark-etl/tests/test_*.py; do
   docker run --rm --pull never --network none --entrypoint pytest -m 2048m --cpus 4.0 \
     --user "$(id -u):$(id -g)" -e PHASE8_FIXTURE_LAKE=/data/lake \
     --tmpfs /tmp:rw,exec,size=384m \
-    -v "$PHASE8_FIXTURE:/data/lake" \
+    -v "$PHASE8_FIXTURE:/data/lake" -v "$(pwd)/pipelines/spark-etl:/app:ro" \
     polyglot-spark-etl:latest -v -p no:cacheprovider "tests/${suite##*/}"
 done
 
@@ -76,6 +76,7 @@ docker run --rm --entrypoint pytest -m 512m \
 echo "=== Phase 8 Spark/DuckDB offline snapshot parity ==="
 docker run --rm --pull never --network none --entrypoint pytest -m 1024m --cpus 2.0 \
   --user "$(id -u):$(id -g)" -v "$PHASE8_FIXTURE:/data/lake:ro" \
+  -v "$(pwd)/analytics/duckdb:/app:ro" \
   polyglot-duckdb-analytics:latest -v -p no:cacheprovider tests/phase8_snapshots.py
 
 echo "=== [5/5] Simulator (1+ tests) ==="
@@ -88,9 +89,19 @@ echo "=== Phase 9 offline training, scoring and search recovery ==="
 docker run --rm --pull never --network none --entrypoint python -m 256m --cpus 1.0 \
   polyglot-ml-inference:latest -c 'import importlib.util; assert importlib.util.find_spec("lightgbm") is None'
 docker run --rm --pull never --network "$NET_NAME" --entrypoint pytest -m 512m --cpus 2.0 \
+  -v "$(pwd)/services/ml-inference/src:/app/src:ro" -v "$(pwd)/services/ml-inference/tests:/app/tests:ro" \
   -e SEARCH_REDIS_URL=redis://redis:6379/9 polyglot-ml-training:latest -v -p no:cacheprovider tests/
 
 echo "=== Benchmark harness tests ==="
 python3 -m unittest discover -s benchmarks/tests -v
+
+if [ "${RUN_PHASE10_CHAOS:-0}" = "1" ]; then
+  "${compose[@]}" down --volumes --remove-orphans
+  phase10_evidence=$(mktemp -d "$(pwd)/benchmarks/raw/phase10-ci.XXXXXX")
+  scripts/chaos_verify.sh --project "phase10-chaos-ci-$$" --fixture benchmarks/fixtures/phase10 \
+    --out "$phase10_evidence/chaos.json"
+  scripts/chaos_verify.sh --project "phase10-chaos-ci-$$" --fixture benchmarks/fixtures/phase10 \
+    --out "$phase10_evidence/chaos.json" --execute
+fi
 
 echo "=== ALL REGRESSION SUITES PASSED ==="

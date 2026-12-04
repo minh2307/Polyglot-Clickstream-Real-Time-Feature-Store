@@ -182,11 +182,15 @@ def fixture(directory, smoke, phase=7):
         catalog_sha256=digest([{**item, "price": str(item["price"])} for item in CATALOG]),
         mixed_vus=8, batch_vus=2, batch_size=50, warmup_seconds=2, request_timeout_ms=5000,
     )
-    if phase == 9:
+    if phase >= 9:
         search = json.loads(SEARCH_FIXTURE.read_bytes())
         plan["search_fixture"] = search
         workload.update(plan_sha256=digest(plan), catalog_sha256=digest(search["catalog"]),
                         search_queries_sha256=digest([search["historical"], search["held_out"]]))
+    if phase == 10:
+        from chaos import FIXTURE, load_events
+        plan["chaos_fixture_sha256"] = load_events(FIXTURE)[1]
+        workload["plan_sha256"] = digest(plan)
     return plan, workload, [rows[i] for i in sorted(dirty)]
 
 
@@ -351,12 +355,20 @@ class Collection:
                 for line in path.read_bytes().splitlines() if (event := json.loads(line))}
 
     def hot_times(self, ingested):
-        # Redis 7 gives the absolute marker expiry. The v1 hot sink uses a fixed 72-hour marker TTL.
+        # Older release markers carry only the fixed 72-hour TTL.
         ids = sorted(ingested)
-        script = "local out={} for _,k in ipairs(ARGV) do out[#out+1]=redis.call('PEXPIRETIME','bench:processed:hot:'..k) end return out"
-        return {event: int(expiry) - 259_200_000 for i in range(0, len(ids), 200)
-                for event, expiry in zip(ids[i:i + 200], self.redis("EVAL", script, "0", *ids[i:i + 200]).splitlines(),
-                                         strict=True) if int(expiry) > 0}
+        script = """local out={}
+        for _, id in ipairs(ARGV) do
+            local key = 'bench:processed:hot:' .. id
+            local marker = redis.call('GET', key)
+            local committed = marker and string.match(marker, ':(%d+)$')
+            local expires = redis.call('PEXPIRETIME', key)
+            out[#out + 1] = tonumber(committed) or (expires > 0 and expires - 259200000 or -1)
+        end
+        return out"""
+        return {event: int(commit) for i in range(0, len(ids), 200)
+                for event, commit in zip(ids[i:i + 200], self.redis("EVAL", script, "0", *ids[i:i + 200]).splitlines(),
+                                         strict=True) if int(commit) >= 0}
 
     def etl(self, kind, *args):
         spark = kind == "spark"
@@ -594,7 +606,7 @@ class Collection:
         wait_for(ready, 55, "API after Spark")
         full, _ = self.etl("duckdb", "--mode", "all", "--as-of", anchor, "--users", *plan["users"],
                            "--products", *plan["products"], "--limit", str(min(50, max(10, len(plan["products"])))))
-        pit = self.pit_probe(plan, full["feature_parity"]) if self.iceberg and self.phase == 9 else None
+        pit = self.pit_probe(plan, full["feature_parity"]) if self.iceberg and self.phase >= 9 else None
         if self.iceberg:
             self.call("stop", "ingestion-serving-api", "mongodb", "redis")
             replay, _ = self.etl("spark", "dlq-replay", "--contract-version", "1.0",
@@ -619,7 +631,7 @@ class Collection:
             write(self.evidence / "cutover.json", full["olap_summary"])
         ml = None
         search = full["olap_summary"]["search_no_result_rate"]
-        if self.phase == 9:
+        if self.phase >= 9:
             ml, paired_search = self.phase9_run(plan, pit)
             write(self.evidence / "search-paired.json", paired_search)
             counted = shell("docker", "run", "--rm", "--pull=never", "--network=none", "--memory", "256m",
@@ -696,10 +708,10 @@ def interrupted(signum, _frame):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", choices=["v1", "v2", "paired"], required=True)
-    parser.add_argument("--suite", choices=["core"], required=True)
+    parser.add_argument("--suite", choices=["core", "streaming"], required=True)
     parser.add_argument("--fixture", type=Path, required=True, help="Directory with events.jsonl and events.manifest.json")
     parser.add_argument("--out", type=Path, required=True, help="JSON file, or directory for --release paired")
-    parser.add_argument("--phase", type=int, choices=(7, 8, 9), default=7)
+    parser.add_argument("--phase", type=int, choices=(7, 8, 9, 10, 11), default=7)
     parser.add_argument("--model-dir", type=Path, help="Exported PIT-trained model bundle for Phase 9")
     parser.add_argument("--runs", type=int, default=3, help="Number of runs per release (minimum 3)")
     parser.add_argument("--smoke", action="store_true", help="Write deterministic schema-only evidence without Docker")
@@ -708,7 +720,15 @@ def main(argv=None):
     output = args.out.resolve()
     directory = output if len(releases) == 2 else output.parent
     paths = {r: directory / f"{r}.json" if len(releases) == 2 else output for r in releases}
+    if args.phase == 11:
+        target_parent = next(path for path in (directory, *directory.parents) if path.exists())
+        if min(shutil.disk_usage(path).free for path in ("/", ROOT, target_parent)) <= 20_000_000_000:
+            print("DEFERRED: Phase 11 requires more than 20 GB free on the local filesystems.", file=sys.stderr)
+            return 2
+        print("Phase 11 streaming collection is unavailable in this harness.", file=sys.stderr)
+        return 2
     try:
+        require(args.suite == "core", "Streaming collection is available only in Phase 11")
         require(args.smoke or args.runs >= 3, "Measured baselines require at least three runs per release")
         plan, workload, dirty = fixture(args.fixture.resolve(), args.smoke, args.phase)
         require(not any(path in {args.fixture.resolve() / "events.jsonl", args.fixture.resolve() / "events.manifest.json"}
@@ -741,7 +761,7 @@ def main(argv=None):
         docker_version = shell("docker", "version", "--format", "{{.Server.Version}}", timeout=15).stdout.strip()
         images = {role: shell("docker", "image", "inspect", "--format", "{{.Id}}", image, timeout=15).stdout.strip()
                   for role, image in IMAGES.items()}
-        if args.phase == 9:
+        if args.phase >= 9:
             images["ml"] = shell("docker", "image", "inspect", "--format", "{{.Id}}", ML_IMAGE, timeout=15).stdout.strip()
             if "v2" in releases:
                 require(args.model_dir is not None, "Phase 9 v2 requires --model-dir")
@@ -796,7 +816,7 @@ def main(argv=None):
                 jar = next((project / "target").glob("*.jar"))
                 jar.rename(project / "target/benchmark.jar")
                 image_names = ("api", "cdc", "spark", "duckdb", "mongodb", "redis")
-                if args.phase == 9 and release == "v2":
+                if args.phase >= 9 and release == "v2":
                     image_names += ("ml",)
                 provenance[release] = {"source_sha256": source_sha, "jar_sha256": sha256(project / "target/benchmark.jar"),
                                        "harness_js_sha256": sha256(script_path),
@@ -815,9 +835,19 @@ def main(argv=None):
                     collectors = Collection(temp / release, temp, evidence, paths[release], release, images, False, args.phase, args.model_dir)
                     try:
                         run = collectors.run(index, plan, dirty, provenance[release])
-                        results[release]["suites"][0]["runs"].append(run)
                     finally:
                         collectors.close()
+                    if args.phase == 10 and release == "v2":
+                        from chaos import FIXTURE, isolated_run
+                        report = isolated_run(f"phase10-chaos-{uuid.uuid4().hex[:12]}",
+                                              FIXTURE, evidence / "chaos-evidence",
+                                              collectors.source, collectors.jar, images)
+                        require(report["fixture_sha256"] == plan["chaos_fixture_sha256"], "Chaos fixture changed")
+                        fields = ("redis_rebuild_mttr_ms", "cold_missing_event_ids", "resume_missing_event_ids",
+                                  "post_recovery_parity_discrepancies", "duplicate_side_effects")
+                        run["chaos"] = {key: report[key] for key in fields}
+                        run["chaos"]["report"] = collectors.artifact(write(evidence / "chaos.json", report))
+                    results[release]["suites"][0]["runs"].append(run)
                 if args.phase >= 8 and len(releases) == 2:
                     inputs = [sha256(rawdir / f"{release}-{index}" / "bronze-inputs.json") for release in releases]
                     require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")

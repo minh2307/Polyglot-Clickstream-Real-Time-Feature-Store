@@ -38,6 +38,9 @@ public class EventDocument {
     @Field("ingested_at")
     private Instant ingestedAt;
 
+    @Field("trace_id")
+    private String traceId;
+
     private Document payload;
 
     private Document context;
@@ -112,6 +115,14 @@ public class EventDocument {
 
     public void setIngestedAt(Instant ingestedAt) {
         this.ingestedAt = ingestedAt;
+    }
+
+    public String getTraceId() {
+        return traceId;
+    }
+
+    public void setTraceId(String traceId) {
+        this.traceId = traceId;
     }
 
     public Document getPayload() {

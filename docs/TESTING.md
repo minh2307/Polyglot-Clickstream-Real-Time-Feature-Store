@@ -151,3 +151,39 @@ For the paired benchmark, pass `--phase 9 --model-dir /path/to/model` to the bas
 and use `compare_releases.py --phase 9`. The benchmark records the model parity and PIT/Redis
 probe, full HTTP score latencies, and catalog lookup results for the historical and held-out
 queries. Search telemetry keeps the original keyword and the result count from the actual lookup.
+
+## 5. Phase 10 monitoring and isolated recovery
+
+The observability profile uses the existing API and data services. Prometheus scrapes every
+15 seconds and keeps 24 hours or 160 MB of TSDB blocks. Set `GRAFANA_ADMIN_PASSWORD` before
+starting Grafana. Both dashboards bind to loopback. CI validates the Prometheus configuration
+and alert rules.
+
+```bash
+docker compose --profile observability up -d prometheus grafana clickstream-metrics
+```
+
+For an existing database, run the stack's `mongo-init` service before rolling out the new API.
+The validator permits optional `trace_id` metadata. The API echoes a valid `X-Trace-Id` or generates
+one. CDC keeps the same ID in Bronze and the bounded hot processed marker. The exporter reads
+verified Bronze counters from the latest Iceberg DQ report.
+
+Run a preflight with a fresh project name beginning with `phase10-chaos-` or `chaos-`.
+
+```bash
+scripts/chaos_verify.sh --project phase10-chaos-test --fixture benchmarks/fixtures/phase10 \
+  --out benchmarks/raw/phase10-test/chaos.json
+scripts/chaos_verify.sh --project phase10-chaos-test --fixture benchmarks/fixtures/phase10 \
+  --out benchmarks/raw/phase10-test/chaos.json --execute
+```
+
+Execution uses locally available standard regression images and the Maven cache. An existing API
+artifact can be passed with `--api-jar`. The harness verifies project ownership, network membership,
+endpoint settings and volume and lake mounts before issuing faults. It holds feature readiness
+closed until the rebuilt Redis projection catches up and matches the fixture. The report contains
+the recovery timeline, exact parity results, the two checkpoint histories and the accepted-event
+reconciliation.
+
+Use `--phase 10` for a full paired collection and comparison. CI runs the isolated chaos fixture
+after the unit and integration suites. Phase 11 collection reports `DEFERRED` below the 20 GB
+local disk requirement.

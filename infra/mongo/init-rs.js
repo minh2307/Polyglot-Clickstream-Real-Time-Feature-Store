@@ -17,12 +17,15 @@ function ensureCollection(name, options) {
     db.createCollection(name, options || {});
     print(`[init-rs.js] Created collection '${name}'.`);
   } else if (options && options.validator) {
-    db.runCommand({
+    const result = db.runCommand({
       collMod: name,
       validator: options.validator,
       validationLevel: options.validationLevel || "strict",
       validationAction: options.validationAction || "error"
     });
+    if (result.ok !== 1) {
+      throw new Error(`Cannot update validation on '${name}': ${result.errmsg}`);
+    }
     print(`[init-rs.js] Updated validator on existing collection '${name}'.`);
   } else {
     print(`[init-rs.js] Collection '${name}' already exists.`);
@@ -85,6 +88,7 @@ const eventsValidator = {
       session_id: { bsonType: "string", minLength: 1, maxLength: 128 },
       event_timestamp: { bsonType: "date" },
       ingested_at: { bsonType: "date" },
+      trace_id: { bsonType: "string", pattern: "^[a-fA-F0-9]{32}$" },
       expires_at: { bsonType: "date" },
       payload: {
         bsonType: "object",

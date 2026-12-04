@@ -25,6 +25,10 @@ jobs:
       - name: Validate Compose configuration
         run: |
           docker compose --env-file /dev/null --profile '*' config --quiet
+          docker compose --env-file /dev/null --profile observability config --quiet
+          docker run --rm --entrypoint /bin/promtool \
+            -v "$PWD/infra/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 \
+            check config /etc/prometheus/prometheus.yml
           docker compose --env-file /dev/null -f benchmarks/compose.core.yml config --quiet
 
       - name: Cache Maven dependencies
@@ -43,10 +47,13 @@ jobs:
           docker build -t polyglot-spark-etl:latest pipelines/spark-etl
           docker build -t polyglot-duckdb-analytics:latest analytics/duckdb
           docker build -t polyglot-simulator:latest tools/simulator
+          docker build -t polyglot-clickstream-api:latest services/ingestion-serving-api
           docker build -t polyglot-ml-inference:latest services/ml-inference
           docker build --target training -t polyglot-ml-training:latest services/ml-inference
 
-      - name: Run regression, PIT, ML and search suites
+      - name: Run regression and isolated Phase 10 chaos verification
+        env:
+          RUN_PHASE10_CHAOS: "1"
         run: |
           mkdir -p "$HOME/.m2"
           # Share the runner cache with the named volume used by the regression script.

@@ -6,6 +6,7 @@ import time
 from typing import Optional
 from pymongo import MongoClient
 from pymongo.database import Database
+from pymongo.read_concern import ReadConcern
 import redis
 from .change_stream_runner import ChangeEventRecord
 from .checkpoints import CheckpointStore, DeadLetterRepository
@@ -34,11 +35,15 @@ def rebuild_redis_from_mongo(
     checkout_timeout_sec: int = 900,
     now_ms: Optional[int] = None,
     logger: Optional[logging.Logger] = None,
+    ingest_cutoff: datetime | None = None,
 ) -> int:
     """Reconstructs Redis online features, recent views, sessions, and active carts deterministically."""
     log = logger or get_logger("redis-rebuild")
     ref_now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
     cutoff_dt = datetime.fromtimestamp(ref_now_ms / 1000.0, tz=timezone.utc) - timedelta(hours=lookback_hours)
+
+    if ingest_cutoff is not None and ingest_cutoff.tzinfo is None:
+        raise ValueError("A durable ingest cutoff requires a timezone")
 
     # Clear target Redis namespace safely (or full DB when prefix is empty)
     if key_prefix:
@@ -53,7 +58,12 @@ def rebuild_redis_from_mongo(
         redis_client.flushdb()
 
     # Load recent events from durable MongoDB events collection sorted deterministically
-    docs = list(db["events"].find({"event_timestamp": {"$gte": cutoff_dt}}))
+    events = db["events"]
+    query = {"event_timestamp": {"$gte": cutoff_dt}}
+    if ingest_cutoff is not None:
+        query["ingested_at"] = {"$lte": ingest_cutoff}
+        events = events.with_options(read_concern=ReadConcern("majority"))
+    docs = list(events.find(query))
     docs.sort(
         key=lambda d: (
             to_epoch_ms(d["event_timestamp"]),
@@ -107,7 +117,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic rebuild of Redis Online Feature Store from MongoDB")
     parser.add_argument("--lookback-hours", type=int, default=24)
     parser.add_argument("--prefix", default=os.getenv("REDIS_KEY_PREFIX", ""))
+    parser.add_argument("--ingest-cutoff", type=datetime.fromisoformat)
     args = parser.parse_args(argv)
+    if args.ingest_cutoff is not None and args.ingest_cutoff.tzinfo is None:
+        parser.error("--ingest-cutoff requires an explicit timezone")
 
     settings = CdcSettings.from_env()
     logger = get_logger("redis-rebuild")
@@ -122,8 +135,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             abandon_timeout_sec=settings.abandon_timeout_sec,
             checkout_timeout_sec=settings.checkout_timeout_sec,
             logger=logger,
+            ingest_cutoff=args.ingest_cutoff,
         )
-        print(json.dumps({"events_replayed": replayed, "lookback_hours": args.lookback_hours, "prefix": args.prefix}))
+        print(json.dumps({"events_replayed": replayed, "lookback_hours": args.lookback_hours, "prefix": args.prefix,
+                          "ingest_cutoff": args.ingest_cutoff.isoformat() if args.ingest_cutoff else None}))
         return 0
     finally:
         redis_client.close()

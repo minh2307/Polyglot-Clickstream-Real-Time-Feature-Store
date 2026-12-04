@@ -366,3 +366,27 @@ def test_change_stream_history_lost_raises_explicit_error():
         runner.run()
     sink.flush.assert_called_once()
 
+
+
+def test_committed_archive_recovers_checkpoint_and_ignores_boundary_redelivery(mongo_db, tmp_path):
+    store = CheckpointStore(mongo_db)
+    repo = DeadLetterRepository(mongo_db)
+    logger = get_logger("cold-commit-test")
+    event = ChangeEventRecord({"_data": "opaque"}, Timestamp(100, 1),
+                              make_event_doc("evt_committed_1", datetime.now(timezone.utc)))
+
+    def crash(_batch):
+        raise RuntimeError("crash after COMMITTED watermark")
+
+    args = (mongo_db, tmp_path, store, repo, logger)
+    sink = BronzeArchiveSink(*args, post_watermark_hook=crash)
+    sink.handle_change(event)
+    with pytest.raises(RuntimeError, match="crash after"):
+        sink.flush()
+    assert store.load_resume_token("cdc-cold-consumer") is None
+    recovered = BronzeArchiveSink(*args)
+    assert store.load_resume_token("cdc-cold-consumer") == event.resume_token
+    recovered.handle_change(event)
+    recovered.flush()
+    assert len(list(tmp_path.rglob("*.jsonl"))) == 1
+    assert mongo_db.cdc_checkpoints.find_one({"_id": "cdc-cold-consumer"})["events_processed"] == 1

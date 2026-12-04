@@ -151,7 +151,10 @@ def archive_batches(config, index: Path | None) -> list[ArchiveBatch]:
 
 def stage_record(stream, document, source, offset, raw_sha, ingest_date) -> str:
     doc_json = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_finite_decimal)
-    content_sha = sha256(doc_json.encode()).hexdigest()
+    # Operational provenance may differ between deliveries of the same business event.
+    business = {key: value for key, value in document.items() if key != "trace_id"}
+    content_sha = sha256(json.dumps(business, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                                    default=_finite_decimal).encode()).hexdigest()
     stream.write(json.dumps({
         "raw_json": doc_json, "ingest_date_str": ingest_date,
         "_source_uri": source, "_source_offset": offset, "_raw_sha256": raw_sha,
@@ -162,7 +165,8 @@ def stage_record(stream, document, source, offset, raw_sha, ingest_date) -> str:
 
 def stage_bronze(config, root, index, contract: Contract, as_of, previous, staging):
     report = {"contract_version": contract.version, "as_of": as_of.isoformat(), "raw_rows": 0,
-              "quarantined_rows": 0, "input_files": 0, "missing": dict.fromkeys(contract.null_fields, 0),
+              "quarantined_rows": 0, "input_files": 0,
+              "verified_bronze_rows": 0, "verified_quarantined_rows": 0, "missing": dict.fromkeys(contract.null_fields, 0),
               "legacy": {"schema_version": 0, "source": 0}, "reasons": {}, "status": "FAILED"}
     checkpoint = dict(previous)
     try:
@@ -180,6 +184,7 @@ def stage_bronze(config, root, index, contract: Contract, as_of, previous, stagi
                 digest = sha256()
                 offset = 0
                 count = 0
+                quarantined_before = report["quarantined_rows"]
                 with batch.path.open("rb") as bronze:
                     for line in bronze:
                         count += 1
@@ -208,6 +213,8 @@ def stage_bronze(config, root, index, contract: Contract, as_of, previous, stagi
                 db.execute("""UPDATE quarantine SET archive_verified = 1
                               WHERE quarantine_id IN (SELECT quarantine_id FROM batch_quarantine)""")
                 db.commit()
+                report["verified_bronze_rows"] += count
+                report["verified_quarantined_rows"] += report["quarantined_rows"] - quarantined_before
                 checkpoint[batch.source] = batch.checkpoint
         failed = contract.failed_null_fields(report["missing"], report["raw_rows"])
         if failed:

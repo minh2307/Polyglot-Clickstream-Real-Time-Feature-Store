@@ -309,6 +309,57 @@ services:
     networks:
       - clickstream-net
 
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=24h
+      - --storage.tsdb.retention.size=160MB
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+    mem_limit: 112m
+    cpus: "0.4"
+    networks: [clickstream-net]
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: ["observability"]
+    environment:
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./infra/monitoring/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/dashboards:/etc/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    mem_limit: 192m
+    cpus: "0.4"
+    networks: [clickstream-net]
+
+  clickstream-metrics:
+    build:
+      context: ./services/cdc-consumers
+    image: polyglot-cdc-consumers:latest
+    profiles: ["observability"]
+    entrypoint: ["python", "-m", "cdc.metrics"]
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-}
+    volumes:
+      - ./data/lake:/data/lake:ro
+    mem_limit: 80m
+    cpus: "0.2"
+    networks: [clickstream-net]
+
 networks:
   clickstream-net:
     driver: bridge
@@ -317,3 +368,4 @@ volumes:
   mongo_data:
   mongo_config:
   redis_data:
+  prometheus_data:

@@ -57,15 +57,28 @@ class BronzeArchiveSink:
 
         self._buffer: list[ChangeEventRecord] = []
         self._last_flush_mono = time.monotonic()
-        self._next_seq, self._prev_end_cluster_time = self._load_watermark_tail()
-
-    def _load_watermark_tail(self) -> tuple[int, Any]:
-        latest = self._watermarks.find_one(sort=[("batch_seq", -1)])
-        if latest is None:
-            return 1, None
-        return int(latest["batch_seq"]) + 1, latest.get("end_cluster_time")
+        latest = self._watermarks.find_one({"archive_status": "COMMITTED"}, sort=[("batch_seq", -1)]) or {}
+        self._next_seq = int(latest.get("batch_seq", 0)) + 1
+        self._prev_end_cluster_time = latest.get("end_cluster_time")
+        self._archived_token = latest.get("resume_token")
+        if self._archived_token is not None:
+            checkpoint = db["cdc_checkpoints"].find_one({"_id": self._consumer_name}) or {}
+            if (checkpoint.get("archive_batch_seq", 0) < latest["batch_seq"]
+                    and (not checkpoint or checkpoint["updated_at"] <= latest["archived_at"])):
+                path = Path(latest["file_path"])
+                if not path.is_file() or compute_sha256(path) != latest["sha256"]:
+                    raise IOError("Cannot resume a committed Bronze watermark with a corrupt archive")
+                self._checkpoint_store.save_checkpoint(
+                    consumer_name=self._consumer_name, resume_token=self._archived_token,
+                    last_event_id=latest["resume_event_id"], events_delta=latest["event_count"],
+                    cluster_time=latest["resume_cluster_time"], archive_batch_seq=latest["batch_seq"],
+                )
 
     def handle_change(self, record: ChangeEventRecord) -> None:
+        if record.resume_token == self._archived_token or (
+            self._buffer and self._buffer[-1].resume_token == record.resume_token
+        ):
+            return
         self._buffer.append(record)
         if len(self._buffer) >= self._batch_max_events:
             self.flush()
@@ -170,6 +183,9 @@ class BronzeArchiveSink:
             "min_ingested_at": min_ingested,
             "max_ingested_at": max_ingested,
             "event_count": len(valid_records),
+            "resume_token": last_record.resume_token,
+            "resume_event_id": valid_records[-1].full_document.get("event_id"),
+            "resume_cluster_time": last_record.cluster_time,
             "file_path": str(final_path),
             "sha256": sha256_hex,
             "archive_status": "COMMITTED",
@@ -191,9 +207,11 @@ class BronzeArchiveSink:
                 last_event_id=last_valid.full_document.get("event_id"),
                 events_delta=len(valid_records),
                 cluster_time=last_record.cluster_time,
+                archive_batch_seq=batch_seq,
             ),
         )
 
+        self._archived_token = last_record.resume_token
         self._next_seq = batch_seq + 1
         self._prev_end_cluster_time = end_ct
 

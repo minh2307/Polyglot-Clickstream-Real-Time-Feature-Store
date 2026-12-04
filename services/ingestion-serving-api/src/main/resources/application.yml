@@ -49,6 +49,14 @@ app:
     batch-size: 100
 
 management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+      minimum-expected-value:
+        http.server.requests: 1ms
+      maximum-expected-value:
+        http.server.requests: 5s
   endpoints:
     web:
       exposure:
@@ -56,6 +64,8 @@ management:
   endpoint:
     health:
       show-details: always
+      probes:
+        enabled: true
   health:
     mongo:
       enabled: true

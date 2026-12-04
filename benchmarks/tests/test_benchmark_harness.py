@@ -6,7 +6,9 @@ import subprocess
 import sys
 from contextlib import redirect_stderr
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -97,7 +99,7 @@ class BenchmarkTests(unittest.TestCase):
         self.runs()[0]["spark"].update(eligible_replay_rows=0, recovered_rows=0, recovery_rate=None)
         self.assertEqual(self.run_cli("--phase", "8"), 2)
 
-    def test_phase9_requires_matched_denominator_and_reports_ml_and_search(self):
+    def phase9_baselines(self):
         from phase9 import search_evidence
 
         path = Path(__file__).resolve().parents[1] / "fixtures/phase9/search.json"
@@ -127,6 +129,9 @@ class BenchmarkTests(unittest.TestCase):
                 if candidate:
                     run["ml"] = {"score_latency": {"samples": 10, "p50_ms": 5, "p95_ms": 10, "p99_ms": 12},
                                  "score_error_rate": 0, "score_contract": {"path": score_file.name, "sha256": sha256(score_file)}}
+
+    def test_phase9_requires_matched_denominator_and_reports_ml_and_search(self):
+        self.phase9_baselines()
         self.assertEqual(self.run_cli("--phase", "9"), 0)
         report = self.markdown.read_text()
         for text in ("ONNX max probability delta", "PIT/Redis exact discrepancies", "+66.67%", "+60.00%"):
@@ -135,6 +140,44 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--phase", "9"), 1)
         self.runs()[0]["duckdb"].update(total_searches=25, zero_result_searches=1, no_result_rate=1 / 25)
         self.assertEqual(self.run_cli("--phase", "9"), 2)
+
+    def test_phase10_checks_mttr_lag_and_each_recovery_integrity_measure(self):
+        self.phase9_baselines()
+        for run in self.runs():
+            run["k6"]["batch_accepted"] = 50
+            run["cdc"].update(hot_p95_lag_ms=999, hot_samples=50, accepted_events=50)
+            run["chaos"] = dict(redis_rebuild_mttr_ms=60000, cold_missing_event_ids=0, resume_missing_event_ids=0,
+                                post_recovery_parity_discrepancies=0, duplicate_side_effects=0, report=self.artifact)
+        self.assertEqual(self.run_cli("--phase", "10"), 0)
+        self.assertIn("chaos.redis_rebuild_mttr_ms", self.markdown.read_text())
+        self.runs()[0]["chaos"]["duplicate_side_effects"] = 1
+        self.assertEqual(self.run_cli("--phase", "10"), 1)
+        self.runs()[0]["chaos"]["duplicate_side_effects"] = 0
+        self.runs()[0]["cdc"]["hot_p95_lag_ms"] = 1000
+        self.assertEqual(self.run_cli("--phase", "10"), 1)
+        self.runs()[0]["chaos"] = None
+        self.assertEqual(self.run_cli("--phase", "10"), 2)
+
+    def test_phase11_defers_on_low_disk_even_with_streaming_suites(self):
+        for baseline in self.baselines.values():
+            for name in ("streaming-50", "streaming-100"):
+                suite = copy.deepcopy(baseline["suites"][0])
+                suite["name"] = name
+                for run in suite["runs"]:
+                    run["k6_batch_slo"] = None
+                baseline["suites"].append(suite)
+        for release, baseline in self.baselines.items():
+            self.paths[release].write_text(json.dumps(baseline), encoding="utf-8")
+        errors = io.StringIO()
+        with patch("compare_releases.shutil.disk_usage", return_value=SimpleNamespace(free=19_000_000_000)), \
+                redirect_stderr(errors):
+            result = main(["--baseline", str(self.paths["v1"]), "--candidate", str(self.paths["v2"]),
+                           "--phase", "11", "--out", str(self.markdown), "--artifact-check", "skip"])
+        self.assertEqual(result, 2)
+        self.assertIn("DEFERRED", errors.getvalue())
+        self.assertFalse(self.markdown.exists())
+        with patch("compare_releases.shutil.disk_usage", return_value=SimpleNamespace(free=19_000_000_000)):
+            self.assertEqual(self.run_cli(), 0)
 
     def test_uses_median_and_does_not_relax_required_kpis(self):
         self.runs()[0]["k6"]["batch_ingest"].update(p95_ms=99, p99_ms=102)

@@ -7,6 +7,8 @@ import com.clickstream.api.dto.EventType;
 import com.clickstream.api.dto.IngestionResponses.FieldErrorDetail;
 import com.clickstream.api.exception.EventValidationException;
 import com.clickstream.api.model.EventDocument;
+import com.clickstream.api.filter.TraceFilter;
+import org.slf4j.MDC;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import java.time.Clock;
@@ -101,6 +103,7 @@ public class EventEnvelopeValidator {
         doc.setSessionId(request.sessionId().trim());
         doc.setEventTimestamp(request.eventTimestamp());
         doc.setIngestedAt(now);
+        doc.setTraceId(MDC.get(TraceFilter.TRACE_KEY));
         doc.setPayload(payloadDoc);
         doc.setContext(contextDoc);
         // expires_at intentionally NOT populated at ingestion (Bronze-First Retention Gate)

@@ -1,0 +1,10 @@
+services:
+  mongo-init:
+    tmpfs:
+      - /data/db
+      - /data/configdb
+  ingestion-serving-api:
+    environment:
+      APP_FEATURE_RECOVERY_FILE: /chaos-control/rebuilding
+    volumes:
+      - ${CHAOS_CONTROL:?}:/chaos-control:ro

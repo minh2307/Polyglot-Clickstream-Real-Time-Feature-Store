@@ -1,0 +1,22 @@
+groups:
+  - name: clickstream
+    rules:
+      - alert: RedisMemoryNearLimit
+        expr: (clickstream_redis_used_memory_bytes / clickstream_redis_maxmemory_bytes >= 0.80) and (clickstream_redis_maxmemory_bytes > 0)
+        for: 5m
+        labels: {severity: warning}
+      - alert: RedisOOM
+        expr: increase(clickstream_redis_oom_errors_total[5m]) > 0
+        labels: {severity: critical}
+      - alert: ClickstreamScrapeDown
+        expr: up{job=~"clickstream-api|clickstream-data"} == 0 or clickstream_exporter_redis_up == 0 or clickstream_exporter_mongodb_up == 0
+        for: 1m
+        labels: {severity: critical}
+      - alert: HotCDCLag
+        expr: clickstream_cdc_hot_lag_seconds >= 1
+        for: 1m
+        labels: {severity: warning}
+      - alert: ColdCDCLag
+        expr: clickstream_cdc_cold_lag_seconds >= 10
+        for: 1m
+        labels: {severity: warning}

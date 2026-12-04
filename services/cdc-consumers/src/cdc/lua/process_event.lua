@@ -291,5 +291,16 @@ if event_type == "add_to_cart" or event_type == "remove_from_cart" or
 end
 
 -- Phase 3: Commit idempotency marker strictly LAST after all mutations succeeded
-redis.call("SET", KEYS[1], "1", "EX", replay_horizon_sec)
+local trace = ev.trace_id
+if type(trace) == "string" and #trace == 32 and string.match(trace, "^%x+$") then
+    local clock = redis.call("TIME")
+    local committed_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+    redis.call("SET", KEYS[1], trace .. ":" .. string.format("%.0f", committed_ms), "EX", replay_horizon_sec)
+    if ev.observe_live == true and tonumber(ev.ingested_ms) then
+        redis.pcall("SET", p .. "metrics:cdc:hot_lag_ms",
+            math.max(0, committed_ms - tonumber(ev.ingested_ms)), "EX", 60)
+    end
+else
+    redis.call("SET", KEYS[1], "1", "EX", replay_horizon_sec)
+end
 return within_1h and 1 or 2

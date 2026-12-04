@@ -124,9 +124,9 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiErrorResponse> handleUnexpected(
             Exception ex,
             HttpServletRequest request) {
-        String traceId = MDC.get("traceId");
+        String traceId = MDC.get("trace_id");
         if (traceId == null) {
-            traceId = UUID.randomUUID().toString();
+            traceId = UUID.randomUUID().toString().replace("-", "");
         }
         LOG.error("Unexpected API error traceId={}", traceId, ex);
         return build(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR",

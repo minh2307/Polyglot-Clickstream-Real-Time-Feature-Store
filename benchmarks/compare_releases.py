@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import sys
 
@@ -311,10 +312,13 @@ def compare(base, candidate, phase):
             metric("core", "duckdb.zero_result_searches", "mục", limit=2, inclusive=True, required=True),
         ])
     if phase >= 10:
+        require(all(run["chaos"] is not None and run["cdc"]["hot_samples"] == run["cdc"]["accepted_events"] > 0
+                    for run in candidate["core"]["runs"]), "Phase 10 requires chaos evidence and lag for every accepted event")
         checks.extend([
             metric("core", "chaos.redis_rebuild_mttr_ms", "ms", limit=60000, inclusive=True, required=True),
             metric("core", "cdc.hot_p95_lag_ms", "ms", limit=1000),
             metric("core", "cdc.dlq_rate", "%", limit=.001),
+            metric("core", "cdc.cold_missing_event_ids", "mục", limit=0, inclusive=True, required=True),
         ])
         for field in ("cold_missing_event_ids", "resume_missing_event_ids", "post_recovery_parity_discrepancies",
                       "duplicate_side_effects"):
@@ -374,6 +378,12 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        if args.phase == 11:
+            paths = (Path("/"), args.baseline.parent, args.candidate.parent, args.out.parent)
+            if any(shutil.disk_usage(next(p for p in (path, *path.parents) if p.exists())).free <= 20_000_000_000
+                   for path in paths):
+                print("DEFERRED: Phase 11 requires more than 20 GB free on each local filesystem.", file=sys.stderr)
+                return 2
         strict = args.artifact_check == "strict"
         base = read(args.baseline, "v1", strict)
         candidate = read(args.candidate, "v2", strict)

@@ -1,0 +1,202 @@
+[
+  {
+    "event_id": "evt_chaos_fixture_0000",
+    "source": "simulator",
+    "event_type": "product_view",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "category": "fixture",
+      "price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0001",
+    "source": "simulator",
+    "event_type": "search_query",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "keyword": "fixture",
+      "result_count": 1
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0002",
+    "source": "simulator",
+    "event_type": "add_to_cart",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "quantity": 1,
+      "unit_price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0003",
+    "source": "simulator",
+    "event_type": "product_view",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "category": "fixture",
+      "price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0004",
+    "source": "simulator",
+    "event_type": "search_query",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "keyword": "fixture",
+      "result_count": 1
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0005",
+    "source": "simulator",
+    "event_type": "add_to_cart",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "quantity": 1,
+      "unit_price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0006",
+    "source": "simulator",
+    "event_type": "product_view",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "category": "fixture",
+      "price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0007",
+    "source": "simulator",
+    "event_type": "search_query",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "keyword": "fixture",
+      "result_count": 1
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0008",
+    "source": "simulator",
+    "event_type": "add_to_cart",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "quantity": 1,
+      "unit_price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0009",
+    "source": "simulator",
+    "event_type": "product_view",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "category": "fixture",
+      "price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0010",
+    "source": "simulator",
+    "event_type": "search_query",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "keyword": "fixture",
+      "result_count": 1
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0011",
+    "source": "simulator",
+    "event_type": "add_to_cart",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "quantity": 1,
+      "unit_price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0012",
+    "source": "simulator",
+    "event_type": "product_view",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "category": "fixture",
+      "price": 1.25,
+      "currency": "USD"
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0013",
+    "source": "simulator",
+    "event_type": "search_query",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "keyword": "fixture",
+      "result_count": 1
+    }
+  },
+  {
+    "event_id": "evt_chaos_fixture_0014",
+    "source": "simulator",
+    "event_type": "add_to_cart",
+    "schema_version": "1.0",
+    "user_id": "chaos_user",
+    "session_id": "chaos_session",
+    "payload": {
+      "product_id": "chaos_product",
+      "quantity": 1,
+      "unit_price": 1.25,
+      "currency": "USD"
+    }
+  }
+]
