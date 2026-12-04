@@ -1,11 +1,57 @@
 from pathlib import Path
+import os
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from streaming_preflight import DISK_MIN, RAM_MIN, check
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class StreamingCiScriptTest(unittest.TestCase):
+    def run_script(self, gate=0, smoke=0):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Fake executables exercise shell orchestration without contacting Docker.
+            for name, body in {
+                "python3": '''#!/bin/bash
+if [[ "$*" == *streaming_preflight.py* ]]; then
+  echo "preflight"; exit "$TEST_GATE"
+fi
+echo "Traceback smoke sentinel" >&2
+exit "$TEST_SMOKE"
+''',
+                "docker": '''#!/bin/bash
+echo "docker $*" >&2
+if [[ "$*" == *"port ingestion-serving-api"* ]]; then echo "127.0.0.1:18080"; fi
+''',
+            }.items():
+                executable = root / name
+                executable.write_text(body)
+                executable.chmod(0o755)
+            return subprocess.run(["bash", str(ROOT / "scripts/verify_streaming_v2.sh")],
+                                  env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                       "TEST_GATE": str(gate), "TEST_SMOKE": str(smoke)},
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+
+    def test_deferred_never_contacts_docker(self):
+        result = self.run_script(gate=2)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("docker ", result.stdout)
+
+    def test_initializes_before_probes_and_preserves_smoke_failure_before_teardown(self):
+        result = self.run_script(smoke=9)
+        self.assertEqual(result.returncode, 9, result.stdout)
+        output = result.stdout
+        self.assertLess(output.index("--exit-code-from mongo-init"), output.index("python readiness.py"))
+        self.assertLess(output.index("python readiness.py"), output.index("--wait-timeout 150"))
+        self.assertLess(output.index("Traceback smoke sentinel"), output.index("Failure diagnostics"))
+        self.assertLess(output.index("FAILED exit=9"), output.index("down --volumes"))
 
 
 class StreamingPreflightTest(unittest.TestCase):
