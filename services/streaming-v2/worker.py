@@ -95,7 +95,7 @@ def main():
     projection = Projection(redis, fixtures)
     consumer = Consumer({
         "bootstrap.servers": bootstrap_servers(), "group.id": GROUP,
-        "enable.auto.commit": False, "enable.auto.offset.store": False,
+        "allow.auto.create.topics": False, "enable.auto.commit": False, "enable.auto.offset.store": False,
         "enable.partition.eof": True, "auto.offset.reset": "error", "session.timeout.ms": 10_000,
     })
     started = time_ns() // 1_000_000

@@ -255,6 +255,7 @@ services:
       - --advertise-kafka-addr=internal://redpanda:9092
       - --schema-registry-addr=internal://0.0.0.0:8081
       - --set=redpanda.write_caching_default=disabled
+      - --set=redpanda.auto_create_topics_enabled=false
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     mem_limit: 1792m
@@ -301,6 +302,11 @@ services:
     cpus: "0.5"
     restart: unless-stopped
     networks: [clickstream-net]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/streaming-bridge-ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
 
   streaming-worker:
     image: polyglot-streaming-v2:local
@@ -308,7 +314,7 @@ services:
     profiles: ["streaming-v2"]
     depends_on:
       streaming-bridge:
-        condition: service_started
+        condition: service_healthy
       streaming-redis:
         condition: service_healthy
     environment:

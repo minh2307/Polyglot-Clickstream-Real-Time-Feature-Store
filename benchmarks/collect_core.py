@@ -359,6 +359,10 @@ class Collection:
         require(not any(item["status"] >= 500 for item in deliveries), f"k6 {profile} returned server errors")
         ids = [event for item in deliveries for event in item["accepted"]]
         require(len(ids) == len(set(ids)), f"k6 {profile} acknowledged a duplicate insert")
+        if self.tier:
+            planned_ids = {event["event_id"] for event in plan["mixed"]}
+            planned_ids.update(event["event_id"] for batch in plan["batch"] for event in batch)
+            require(set(ids) == planned_ids, f"k6 {profile} did not accept the full matched corpus")
         # k6 window excludes Docker startup. Its unrounded duration comes from count / exported rate.
         rate = raw["metrics"]["http_reqs"]["rate"]
         wall = raw["metrics"]["http_reqs"]["count"] / rate
@@ -763,8 +767,9 @@ def main(argv=None):
     directory = output if len(releases) == 2 else output.parent
     paths = {r: directory / f"{r}.json" if len(releases) == 2 else output for r in releases}
     streaming_suite = args.suite == "streaming"
+    streaming_paths = (ROOT / "data/lake", ROOT / "benchmarks/raw", directory, args.fixture.resolve())
     if streaming_suite or args.phase == 11:
-        ready, message = check_streaming(ROOT / "data/lake", ROOT / "benchmarks/raw", directory, args.fixture.resolve())
+        ready, message = check_streaming(*streaming_paths)
         print(message, file=sys.stderr)
         if not ready:
             return 2
@@ -922,6 +927,11 @@ def main(argv=None):
                     results[release]["suites"].append(suites[release])
                 for index in range(1, args.runs + 1):
                     for release in (releases if index % 2 else reversed(releases)):
+                        if tier:
+                            ready, message = check_streaming(*streaming_paths)
+                            if not ready:
+                                print(message, file=sys.stderr)
+                                return 2
                         print(f"Collecting {suites[release]['name']} run {index}/{args.runs} for {release} ({run_id})", flush=True)
                         disk("/", 900)
                         evidence = rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}"

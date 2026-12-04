@@ -3,8 +3,11 @@
 From the repository root, run the headroom gate before starting the optional profile.
 
 ```bash
-python3 benchmarks/streaming_preflight.py
-docker compose --profile always-on --profile streaming-v2 up -d --build
+python3 benchmarks/streaming_preflight.py &&
+  docker compose --profile always-on --profile streaming-v2 up -d --build
+```
+
+```bash
 curl 'http://127.0.0.1:8080/api/v1/trending/products?precision=exact'
 ```
 

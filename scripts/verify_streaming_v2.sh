@@ -2,13 +2,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-if python3 benchmarks/streaming_preflight.py; then
-  :
-else
-  code=$?
-  [[ "$code" == 2 ]] && exit 0
-  exit "$code"
-fi
+preflight() {
+  if python3 benchmarks/streaming_preflight.py; then
+    return
+  else
+    code=$?
+    [[ "$code" == 2 ]] && exit 0
+    exit "$code"
+  fi
+}
+preflight
 
 project="phase11-ci-$(id -u)-$$"
 scratch=$(mktemp -d)
@@ -27,7 +30,9 @@ trap cleanup EXIT
 docker run --rm --pull never --entrypoint cat polyglot-clickstream-api:latest /app/app.jar > "$BENCH_JAR"
 "${compose[@]}" pull redpanda streaming-redis
 "${compose[@]}" build streaming-bridge
+preflight
 "${compose[@]}" up -d --pull never --wait mongodb redis streaming-redis redpanda
+"${compose[@]}" run --rm --no-deps --pull never mongo-init
 "${compose[@]}" up -d --pull never streaming-bridge streaming-worker ingestion-serving-api
 "${compose[@]}" exec -T streaming-bridge python broker.py registry-test
 target=$("${compose[@]}" port ingestion-serving-api 8080)

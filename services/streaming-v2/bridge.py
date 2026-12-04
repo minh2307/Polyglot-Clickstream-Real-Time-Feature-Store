@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+from pathlib import Path
 from time import monotonic
 
 from broker import CONTROL_KEY, Publisher, Registry, create_topics
@@ -11,6 +12,7 @@ from contract import DLQ_TOPIC, PARTITIONS, TOPIC, envelope, epoch_ms
 
 CHECKPOINT = "streaming-v2-bridge"
 BATCH_SIZE = 250
+READY = Path("/tmp/streaming-bridge-ready")
 
 
 def deliver_changes(changes, publish, checkpoint):
@@ -41,6 +43,7 @@ def main():
     from pymongo.read_concern import ReadConcern
     from pymongo.write_concern import WriteConcern
 
+    READY.unlink(missing_ok=True)
     logging.basicConfig(level=logging.INFO)
     create_topics()
     registry = Registry()
@@ -83,6 +86,7 @@ def main():
             marker = json.dumps({"coverage_floor": epoch_ms(state["coverage_floor"])}).encode()
             publisher.send((TOPIC, CONTROL_KEY, marker, p) for p in range(PARTITIONS))
             checkpoints.update_one({"_id": CHECKPOINT}, {"$set": {"bootstrapped": True}})
+        READY.touch()
         logging.info("Streaming Mongo change stream is ready")
         while stream.alive:
             batch = []

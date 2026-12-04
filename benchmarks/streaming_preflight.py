@@ -34,12 +34,21 @@ def docker_root():
     return root
 
 
+def existing_parent(path):
+    for candidate in (path, *path.parents):
+        try:
+            candidate.stat()
+            return candidate
+        except FileNotFoundError:
+            continue
+    raise FileNotFoundError(path)
+
+
 def check(lake, *paths):
     try:
         reasons = []
         for path in dict.fromkeys((Path("/"), lake, *paths)):
-            actual = next(parent for parent in (path, *path.parents) if parent.exists())
-            free = shutil.disk_usage(actual).free
+            free = shutil.disk_usage(existing_parent(path)).free
             if free <= DISK_MIN:
                 reasons.append(f"{path} free={free} bytes (need > {DISK_MIN})")
         ram = available_ram()
