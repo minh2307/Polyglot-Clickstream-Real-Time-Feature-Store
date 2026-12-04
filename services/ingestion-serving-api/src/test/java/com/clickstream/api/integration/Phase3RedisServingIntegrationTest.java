@@ -10,7 +10,9 @@ import com.clickstream.api.model.EventDocument;
 import com.clickstream.api.service.CartAbandonWorker;
 import com.mongodb.MongoTimeoutException;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.bson.Document;
@@ -93,6 +95,33 @@ class Phase3RedisServingIntegrationTest {
             redisTemplate.delete(keys);
         }
         mongoTemplate.getCollection("events").deleteMany(new Document());
+    }
+
+    @Test
+    void readsFinalizedExactWindowFromRealRedisWithoutChangingV1() {
+        long cutoff = 1770000000000L;
+        String exactPrefix = PREFIX + "streaming:v2:";
+        String route = "/api/v1/trending/products";
+        ResponseEntity<ApiErrorResponse> unavailable = restTemplate.getForEntity(
+                route + "?precision=exact", ApiErrorResponse.class);
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, unavailable.getStatusCode());
+        redisTemplate.opsForValue().set(exactPrefix + "ready", cutoff + ":0", Duration.ofSeconds(15));
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"lower\",[\"alpha\"],5]", cutoff - 3_600_000L);
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"pre\",[\"excluded\"],5]", cutoff - 3_600_001L);
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"upper\",[\"beta\"],5]", cutoff);
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"post\",[\"excluded\"],5]", cutoff + 1);
+        ResponseEntity<TrendingProductsResponse> exact = restTemplate.getForEntity(
+                route + "?precision=exact", TrendingProductsResponse.class);
+        assertEquals(HttpStatus.OK, exact.getStatusCode());
+        assertNotNull(exact.getBody());
+        assertEquals("event_time_exact_3600s", exact.getBody().granularity());
+        assertEquals(Instant.ofEpochMilli(cutoff), exact.getBody().asOf());
+        assertEquals(List.of("alpha", "beta"), exact.getBody().items().stream().map(item -> item.productId()).toList());
+        ResponseEntity<TrendingProductsResponse> approximate = restTemplate.getForEntity(
+                route, TrendingProductsResponse.class);
+        assertNotNull(approximate.getBody());
+        assertEquals("5m_bucket_13_approx", approximate.getBody().granularity());
+        assertTrue(approximate.getBody().items().isEmpty());
     }
 
     @Test

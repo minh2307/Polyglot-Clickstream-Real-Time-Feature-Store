@@ -30,10 +30,15 @@ public class OnlineFeatureController {
     }
 
     @GetMapping("/trending/products")
-    @Operation(summary = "Get approximate rolling 1h trending products (5-minute buckets)")
+    @Operation(summary = "Get rolling 1h trending products, optionally at a finalized exact cutoff")
     public TrendingProductsResponse getTrendingProducts(
             @RequestParam(defaultValue = "1h") String window,
-            @RequestParam(defaultValue = "10") int limit) {
+            @RequestParam(defaultValue = "10") int limit,
+            @RequestParam(required = false) String precision,
+            @RequestParam(required = false) String as_of) {
+        if ("exact".equalsIgnoreCase(precision)) {
+            return featureService.getExactTrendingProducts(window, limit, as_of);
+        }
         return featureService.getTrendingProducts(window, limit);
     }
 

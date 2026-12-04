@@ -244,8 +244,13 @@ def verify(stack, fixture, gate_directory):
     require(re.fullmatch(r"127\.0\.0\.1:[0-9]+", endpoint), "API is not published on a dedicated loopback port")
     stack.api = f"http://{endpoint}"
     wait_for(api_ready, 55, "Chaos API")
-    wait_for(lambda: all("Change Stream" in stack.call("logs", "--no-color", role)
-                         for role in ("cdc-hot-consumer", "cdc-cold-consumer")), 20, "CDC streams")
+    try:
+        wait_for(lambda: all("Change Stream" in stack.call("logs", "--no-color", role)
+                             for role in ("cdc-hot-consumer", "cdc-cold-consumer")), 20, "CDC streams")
+    except RuntimeError as error:
+        logs = "\n".join(f"{role}: {stack.call('logs', '--no-color', role)[-2000:]}"
+                         for role in ("cdc-hot-consumer", "cdc-cold-consumer"))
+        raise RuntimeError(f"{error}\n{logs}") from error
     roles = verify_isolation(stack, gate_directory)
     for item in enumerate(events[:first]):
         send(*item)

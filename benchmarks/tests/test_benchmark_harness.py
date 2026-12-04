@@ -169,15 +169,51 @@ class BenchmarkTests(unittest.TestCase):
         for release, baseline in self.baselines.items():
             self.paths[release].write_text(json.dumps(baseline), encoding="utf-8")
         errors = io.StringIO()
-        with patch("compare_releases.shutil.disk_usage", return_value=SimpleNamespace(free=19_000_000_000)), \
+        with patch("streaming_preflight.shutil.disk_usage", return_value=SimpleNamespace(free=19_000_000_000)), \
                 redirect_stderr(errors):
             result = main(["--baseline", str(self.paths["v1"]), "--candidate", str(self.paths["v2"]),
                            "--phase", "11", "--out", str(self.markdown), "--artifact-check", "skip"])
         self.assertEqual(result, 2)
         self.assertIn("DEFERRED", errors.getvalue())
         self.assertFalse(self.markdown.exists())
-        with patch("compare_releases.shutil.disk_usage", return_value=SimpleNamespace(free=19_000_000_000)):
+        with patch("streaming_preflight.shutil.disk_usage", return_value=SimpleNamespace(free=19_000_000_000)):
             self.assertEqual(self.run_cli(), 0)
+
+    def test_phase11_requires_each_tier_throughput_exact_zero_and_matched_offline(self):
+        from streaming import ROLE_LIMITS
+
+        self.phase9_baselines()
+        for release in self.paths:
+            for run in self.runs(release):
+                run["k6"]["batch_accepted"] = 50
+                run["cdc"].update(accepted_events=50, hot_samples=50, hot_p95_lag_ms=250)
+                run["chaos"] = dict(redis_rebuild_mttr_ms=5000, cold_missing_event_ids=0,
+                                    resume_missing_event_ids=0, post_recovery_parity_discrepancies=0,
+                                    duplicate_side_effects=0, report=self.artifact)
+            for tier in (50, 100):
+                suite = copy.deepcopy(self.baselines[release]["suites"][0])
+                suite["name"] = f"streaming-{tier}"
+                suite["workload"].update(mixed_vus=tier * 4 // 5, batch_vus=tier // 5)
+                if release == "v2":
+                    suite["environment"]["per_role_limits"].update({
+                        key: {"cpus": cpu, "ram_bytes": mib * 1024**2}
+                        for key, (cpu, mib) in ROLE_LIMITS.items()
+                    })
+                for run in suite["runs"]:
+                    run["k6_batch_slo"] = None
+                    run["k6"]["combined_events_per_sec"] = 800 if release == "v2" else 700
+                    error = 0 if release == "v2" else 1
+                    run["duckdb"].update(trending_mae=error, trending_max_abs_delta=error,
+                                         trending_full_silver_mae=1, late_beyond_watermark=1)
+                self.baselines[release]["suites"].append(suite)
+        with patch("compare_releases.check_streaming", return_value=(True, "READY Phase 11")):
+            self.assertEqual(self.run_cli("--phase", "11", "--artifact-check", "skip"), 0)
+            v2_high = self.baselines["v2"]["suites"][2]
+            for run in v2_high["runs"]:
+                run["k6"]["combined_events_per_sec"] = 760
+            self.assertEqual(self.run_cli("--phase", "11", "--artifact-check", "skip"), 1)
+            v2_high["runs"][0]["duckdb"]["as_of"] = "2026-12-02T00:00:00Z"
+            self.assertEqual(self.run_cli("--phase", "11", "--artifact-check", "skip"), 2)
 
     def test_uses_median_and_does_not_relax_required_kpis(self):
         self.runs()[0]["k6"]["batch_ingest"].update(p95_ms=99, p99_ms=102)

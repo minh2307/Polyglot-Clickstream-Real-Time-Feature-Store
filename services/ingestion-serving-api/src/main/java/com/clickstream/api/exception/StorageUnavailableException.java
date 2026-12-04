@@ -1,7 +1,7 @@
 package com.clickstream.api.exception;
 
 /**
- * Thrown when MongoDB cannot durably acknowledge a write within bounded timeout.
+ * Thrown when a storage dependency cannot satisfy a request.
  */
 public class StorageUnavailableException extends RuntimeException {
 

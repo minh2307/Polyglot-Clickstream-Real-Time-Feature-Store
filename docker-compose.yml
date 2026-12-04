@@ -2,7 +2,7 @@ services:
   mongodb:
     image: mongo:7
     container_name: clickstream-mongodb
-    profiles: ["phase1", "phase2", "always-on", "maintenance"]
+    profiles: ["phase1", "phase2", "always-on", "maintenance", "streaming-v2"]
     command:
       - mongod
       - --replSet
@@ -32,7 +32,7 @@ services:
   mongo-init:
     image: mongo:7
     container_name: clickstream-mongo-init
-    profiles: ["phase1", "phase2", "always-on", "maintenance"]
+    profiles: ["phase1", "phase2", "always-on", "maintenance", "streaming-v2"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -56,7 +56,7 @@ services:
       context: ./services/ingestion-serving-api
       dockerfile: Dockerfile
     container_name: clickstream-api
-    profiles: ["phase1", "phase2", "always-on"]
+    profiles: ["phase1", "phase2", "always-on", "streaming-v2"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -67,6 +67,7 @@ services:
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PORT: "6379"
       APP_REDIS_ENABLED: ${APP_REDIS_ENABLED:-false}
+      APP_STREAMING_REDIS_HOST: streaming-redis
       APP_ABANDON_WORKER_ENABLED: ${APP_ABANDON_WORKER_ENABLED:-false}
       JAVA_OPTS: ${JAVA_OPTS:--Xms128m -Xmx384m -XX:+UseG1GC}
       APP_RATE_LIMIT_ENABLED: ${APP_RATE_LIMIT_ENABLED:-false}
@@ -91,7 +92,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: clickstream-redis
-    profiles: ["redis", "always-on"]
+    profiles: ["redis", "always-on", "streaming-v2"]
     command:
       - redis-server
       - --maxmemory
@@ -148,7 +149,7 @@ services:
       context: ./services/cdc-consumers
       dockerfile: Dockerfile
     container_name: clickstream-cdc-hot
-    profiles: ["always-on"]
+    profiles: ["always-on", "streaming-v2"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -240,6 +241,82 @@ services:
     restart: "no"
     networks:
       - clickstream-net
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.3.11
+    profiles: ["streaming-v2"]
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1152M
+      - --kafka-addr=internal://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda:9092
+      - --schema-registry-addr=internal://0.0.0.0:8081
+      - --set=redpanda.write_caching_default=disabled
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    mem_limit: 1792m
+    cpus: "1.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=localhost:9092"]
+      interval: 3s
+      timeout: 4s
+      retries: 25
+
+  streaming-redis:
+    image: redis:7.4-alpine
+    profiles: ["streaming-v2"]
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "noeviction",
+              "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - streaming_redis_data:/data
+    mem_limit: 512m
+    cpus: "0.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  streaming-bridge:
+    build: ./services/streaming-v2
+    image: polyglot-streaming-v2:local
+    profiles: ["streaming-v2"]
+    command: ["python", "bridge.py"]
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=5000}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+    mem_limit: 256m
+    cpus: "0.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+
+  streaming-worker:
+    image: polyglot-streaming-v2:local
+    pull_policy: never
+    profiles: ["streaming-v2"]
+    depends_on:
+      streaming-bridge:
+        condition: service_started
+      streaming-redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: streaming-redis
+    mem_limit: 256m
+    cpus: "0.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
 
   ml-inference:
     build:
@@ -365,6 +442,8 @@ networks:
     driver: bridge
 
 volumes:
+  redpanda_data:
+  streaming_redis_data:
   mongo_data:
   mongo_config:
   redis_data:

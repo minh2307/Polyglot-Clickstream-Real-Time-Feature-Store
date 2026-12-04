@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -7,10 +8,28 @@ from unittest import TestCase
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from chaos import FIXTURE, load_events, main, preflight, verify_isolation
+from chaos import FIXTURE, load_events, main, preflight, verify, verify_isolation
+from collect_core import Collection, IMAGES
 
 
 class Phase10Tests(TestCase):
+    def test_cdc_timeout_includes_worker_logs(self):
+        def call(*args):
+            return "127.0.0.1:8080" if args[0] == "port" else "PermissionError: bronze" if args[0] == "logs" else ""
+
+        stack = SimpleNamespace(call=call, http=lambda _: b'{"status":"UP"}')
+        with TemporaryDirectory() as directory, patch("collect_core.wait_for", side_effect=[True, RuntimeError("Timed out waiting for CDC streams")]):
+            with self.assertRaisesRegex(RuntimeError, "PermissionError: bronze"):
+                verify(stack, FIXTURE, Path(directory))
+
+    def test_cold_consumer_uses_lake_owner(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            stack = Collection(FIXTURE.parents[2], root, root, root / "report.json", "v2", IMAGES, False, 10)
+            self.assertEqual(stack.env["BENCH_LAKE_OWNER"], f"{os.getuid()}:{os.getgid()}")
+            compose = (FIXTURE.parents[2] / "benchmarks/compose.core.yml").read_text()
+            self.assertIn('user: "${BENCH_LAKE_OWNER:-1000:1000}"', compose)
+
     def test_preflight_rejects_shared_project_names_before_accessing_docker(self):
         with patch("chaos.inspect", side_effect=AssertionError("Docker must not be contacted")):
             for name in ("default", "clickstream", "../../chaos-test", "chaos-", "phase10-chaos-"):

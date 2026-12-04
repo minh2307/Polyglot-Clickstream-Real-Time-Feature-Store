@@ -4,7 +4,12 @@ import { check, sleep } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
 
 const plan = JSON.parse(open('/fixture/plan.json'));
-const profile = __ENV.PROFILE;
+const profile = __ENV.PROFILE || 'slo';
+const tier = profile.startsWith('streaming-') ? Number(profile.split('-')[1]) : 0;
+const isMixed = profile === 'mixed' || tier > 0;
+const mixedVus = tier ? tier * 0.8 : 8;
+const batchVus = tier ? tier * 0.2 : 2;
+const exactTrending = __ENV.EXACT_TRENDING === '1';
 const duration = {
   single_ingest: new Trend('single_ingest_duration_ms', true),
   batch_ingest: new Trend('batch_ingest_duration_ms', true),
@@ -18,9 +23,9 @@ function scenario(vus, iterations, handler) {
 }
 
 export const options = {
-  scenarios: profile === 'mixed' ? {
-    mixed: scenario(8, plan.mixed.length, 'mixed'),
-    batch: scenario(2, plan.batch.length, 'batch'),
+  scenarios: isMixed ? {
+    mixed: scenario(mixedVus, plan.mixed.length, 'mixed'),
+    batch: scenario(batchVus, plan.batch.length, 'batch'),
   } : { batch100: scenario(2, plan.batch100.length, 'batch') },
   discardResponseBodies: false,
 };
@@ -44,13 +49,13 @@ function waitForSlot(index, vus, slotMs) {
 
 export function mixed() {
   const index = exec.scenario.iterationInTest;
-  waitForSlot(index, 8, plan.mixed_slot_ms);
+  if (!tier) waitForSlot(index, mixedVus, plan.mixed_slot_ms);
   const event = plan.mixed[index];
   const response = http.post(`${base}/api/v1/events`, JSON.stringify(event), params);
   const accepted = response.status === 202 && response.json('status') === 'ACCEPTED' ? [event.event_id] : [];
   emit('single_ingest', index, response, accepted.length === 1, accepted);
   const routes = {
-    trending: '/trending/products?limit=10',
+    trending: `/trending/products?limit=10${exactTrending ? '&precision=exact' : ''}`,
     user_features: `/features/users/${encodeURIComponent(plan.users[index % plan.users.length])}?as_of=${plan.anchor}`,
     product_features: `/features/products/${encodeURIComponent(plan.products[index % plan.products.length])}?as_of=${plan.anchor}`,
   };
@@ -62,8 +67,8 @@ export function mixed() {
 
 export function batch() {
   const index = exec.scenario.iterationInTest;
-  if (profile === 'mixed') waitForSlot(index, 2, plan.mixed_batch_slot_ms);
-  const events = plan[profile === 'mixed' ? 'batch' : 'batch100'][index];
+  if (profile === 'mixed') waitForSlot(index, batchVus, plan.mixed_batch_slot_ms);
+  const events = plan[isMixed ? 'batch' : 'batch100'][index];
   const response = http.post(`${base}/api/v1/events/batch`, JSON.stringify({ events }), params);
   const body = response.status === 202 ? response.json() : {};
   const outcomes = body.results || [];

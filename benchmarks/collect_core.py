@@ -22,8 +22,10 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 import uuid
 
-from compare_releases import ROLES, ROUTES, require, sha256, utc, validate
+from compare_releases import ROLES, ROUTES, read, require, sha256, utc, validate
 from phase9 import development_candidates, score_measurement, search_evidence, service_normalizer
+import streaming
+from streaming_preflight import check as check_streaming
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = {
@@ -115,7 +117,7 @@ def canonical_bronze(records, anchor):
     return [dict({key: event[key] for key in fields if key in event}, ingested_at=anchor) for event in records]
 
 
-def fixture(directory, smoke, phase=7):
+def fixture(directory, smoke, phase=7, streaming_suite=False):
     corpus, metadata = directory / "events.jsonl", directory / "events.manifest.json"
     manifest = json.loads(metadata.read_bytes())
     require(utc(manifest["base_time"]) and sha256(corpus) == manifest["dataset_sha256"],
@@ -182,6 +184,12 @@ def fixture(directory, smoke, phase=7):
         catalog_sha256=digest([{**item, "price": str(item["price"])} for item in CATALOG]),
         mixed_vus=8, batch_vus=2, batch_size=50, warmup_seconds=2, request_timeout_ms=5000,
     )
+    if streaming_suite:
+        plan["products"] = sorted({item["product_id"] for item in CATALOG} | set(products))
+        plan["mixed"].extend(batch100)
+        plan["streaming"] = {"tiers": [50, 100], "max_seconds": 75,
+                             "warm_cutoff": streaming.cutoffs(plan)[0].isoformat()}
+        workload["plan_sha256"] = digest(plan)
     if phase >= 9:
         search = json.loads(SEARCH_FIXTURE.read_bytes())
         plan["search_fixture"] = search
@@ -214,11 +222,11 @@ def memory_bytes(display):
     return round(Decimal(value) * TOKENS[unit])
 
 
-def memory_metrics(samples, artifact):
-    require(samples and all(set(sample["bytes"]) == set(ROLES) for sample in samples), "Missing Docker stats roles")
+def memory_metrics(samples, artifact, roles=ROLES):
+    require(samples and all(set(sample["bytes"]) == set(roles) for sample in samples), "Missing Docker stats roles")
     return {"sample_interval_ms": 1000, "sample_count": len(samples),
-            "peak_by_role_bytes": {role: max(s["bytes"][role] for s in samples) for role in ROLES},
-            "peak_always_on_bytes": max(sum(s["bytes"].values()) for s in samples), "raw_samples": artifact}
+            "peak_by_role_bytes": {role: max(s["bytes"][role] for s in samples) for role in roles},
+            "peak_always_on_bytes": max(sum(s["bytes"][role] for role in ROLES) for s in samples), "raw_samples": artifact}
 
 
 def wait_for(callback, seconds, label):
@@ -251,10 +259,12 @@ def metrics_from_k6(raw, deliveries, wall, artifact):
 
 
 class Collection:
-    def __init__(self, source, scratch, evidence, output, release, images, smoke, phase=7, model_dir=None):
+    def __init__(self, source, scratch, evidence, output, release, images, smoke, phase=7, model_dir=None, tier=0):
         self.source, self.scratch, self.evidence, self.output = source, scratch, evidence, output
         self.release, self.images, self.smoke = release, images, smoke
         self.phase = phase
+        self.tier = tier
+        self.exact = tier and release == "v2"
         self.iceberg = phase >= 8 and release == "v2"
         self.model_dir = model_dir
         self.project = f"phase{phase}-{uuid.uuid4().hex[:12]}"
@@ -266,10 +276,13 @@ class Collection:
         self.env = dict(os.environ, BENCH_SOURCE=str(source), BENCH_LAKE=str(self.lake), BENCH_DB=self.db,
                         BENCH_JAR=str(self.jar), BENCH_JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC" if release == "v1"
                         else "-Xms128m -Xmx384m -XX:+UseG1GC",
+                        BENCH_LAKE_OWNER=f"{os.getuid()}:{os.getgid()}",
                         BENCH_API_IMAGE=images["api"], BENCH_CDC_IMAGE=images["cdc"],
                         BENCH_MONGO_IMAGE=images["mongodb"], BENCH_REDIS_IMAGE=images["redis"])
         self.compose = ("docker", "compose", "--env-file", "/dev/null", "-p", self.project,
                         "-f", str(ROOT / "benchmarks/compose.core.yml"))
+        if self.exact:
+            self.compose += ("-f", str(ROOT / "benchmarks/streaming.compose.yml"), "--profile", "streaming-v2")
         self.samples, self.sample_errors = [], []
         self.stop_sampling = threading.Event()
         self.one_shot = set()
@@ -322,7 +335,8 @@ class Collection:
                 "--user", f"{os.getuid()}:{os.getgid()}",
                 "-v", f"{self.scratch / 'plan.json'}:/fixture/plan.json:ro",
                 "-v", f"{self.scratch / 'core.js'}:/scripts/core.js:ro",
-                "-v", f"{directory}:/out", "-e", f"PROFILE={profile}", self.images["k6"],
+                "-v", f"{directory}:/out", "-e", f"PROFILE={profile}",
+                "-e", f"EXACT_TRENDING={int(bool(self.exact))}", self.images["k6"],
                 "run", "--quiet", "--log-format", "raw", "--console-output", "/out/requests.jsonl",
                 "--summary-trend-stats", "med,p(95),p(99)", "--summary-export", "/out/summary.json", "/scripts/core.js")
         start = time.monotonic()
@@ -336,8 +350,8 @@ class Collection:
         deliveries = []
         for line in (directory / "requests.jsonl").read_text().splitlines():
             deliveries.append(json.loads(line[line.index("{"):]))
-        expected = {("batch_ingest", index) for index in range(len(plan["batch" if profile == "mixed" else "batch100"]))}
-        if profile == "mixed":
+        expected = {("batch_ingest", index) for index in range(len(plan["batch100" if profile == "slo" else "batch"]))}
+        if profile != "slo":
             expected.update((route, index) for route in ROUTES if route != "batch_ingest"
                             for index in range(len(plan["mixed"])))
         require(len(deliveries) == len(expected) and {(r["route"], r["index"]) for r in deliveries} == expected,
@@ -465,6 +479,9 @@ class Collection:
     def run(self, index, plan, dirty, provenance):
         started = now()
         self.call("up", "-d", "--pull", "never", "--wait", "mongodb", "redis")
+        if self.exact:
+            self.call("up", "-d", "--pull", "never", "--wait", "streaming-redis", "redpanda")
+            self.call("up", "-d", "--pull", "never", "streaming-bridge", "streaming-worker")
         self.call("up", "-d", "--pull", "never", "ingestion-serving-api", "cdc-hot-consumer", "cdc-cold-consumer")
         port = self.call("port", "ingestion-serving-api", "8080").split(":")[-1]
         self.api = f"http://127.0.0.1:{port}"
@@ -497,23 +514,27 @@ class Collection:
         wait_for(lambda: warm_ids <= self.bronze_records().keys() and warm_ids <= self.hot_times(warm_ids).keys(),
                  35, "warm up CDC")
         anchor = plan["anchor"]
+        if self.exact:
+            wait_for(lambda: streaming.caught_up(self, warm_ids), 45, "Phase 11 durable warmup events")
+            streaming.finalize(self, streaming.cutoffs(plan)[0], wait_for)
         for _ in range(plan["warm_get_iterations"]):
-            self.http("/api/v1/trending/products")
+            self.http("/api/v1/trending/products" + ("?precision=exact" if self.exact else ""))
             self.http(f"/api/v1/features/users/{plan['users'][0]}?as_of={anchor}")
             self.http(f"/api/v1/features/products/{plan['products'][0]}?as_of={anchor}")
         time.sleep(plan["warmup_seconds"])
         (self.evidence / "prometheus-before.txt").write_bytes(self.http("/actuator/prometheus"))
-        containers = {role: self.call("ps", "-q", role) for role in ROLES}
+        roles = (*ROLES, *streaming.ROLE_LIMITS) if self.exact else ROLES
+        containers = {role: self.call("ps", "-q", role) for role in roles}
         monitor = threading.Thread(target=self.sample, args=(containers,), daemon=True)
         monitor.start()
         try:
-            mixed, mixed_ids = self.k6(plan, "mixed")
-            batch, batch_ids = self.k6(plan, "slo")
+            mixed, mixed_ids = self.k6(plan, f"streaming-{self.tier}" if self.tier else "mixed")
+            batch, batch_ids = self.k6(plan, "slo") if not self.tier else (None, set())
         finally:
             self.stop_sampling.set()
             monitor.join(15)
         require(not self.sample_errors and len(self.samples) > 0, f"Docker stats failed: {self.sample_errors}")
-        memory = memory_metrics(self.samples, self.artifact(write(self.evidence / "stats.json", self.samples)))
+        memory = memory_metrics(self.samples, self.artifact(write(self.evidence / "stats.json", self.samples)), roles)
         (self.evidence / "prometheus-after.txt").write_bytes(self.http("/actuator/prometheus"))
         accepted = mixed_ids | batch_ids
         require(not mixed_ids & batch_ids and not accepted & warm_ids, "Overlap in measured and warmup acceptance")
@@ -537,6 +558,12 @@ class Collection:
               "missing_cold": sorted(accepted - bronze.keys()), "dlq_ids": dlq, "runtime": provenance,
               "project": self.project, "database": self.db, "accepted_measured": sorted(accepted)})
         cdc["report"] = self.artifact(self.evidence / "cdc.json")
+
+        streaming_input = None
+        if self.tier:
+            streaming_input = write(self.evidence / "streaming-online.json", streaming.capture(self, plan, accepted, wait_for))
+            if self.exact:
+                self.call("stop", *streaming.ROLE_LIMITS)
 
         # Keep the original archival records. Run initial Silver/Gold on warm data, then replay
         # the measured and dirty increment using a second partition that excludes warm-up rows.
@@ -606,6 +633,17 @@ class Collection:
         wait_for(ready, 55, "API after Spark")
         full, _ = self.etl("duckdb", "--mode", "all", "--as-of", anchor, "--users", *plan["users"],
                            "--products", *plan["products"], "--limit", str(min(50, max(10, len(plan["products"])))))
+        stream_report = None
+        if streaming_input:
+            raw_report = shell("docker", "run", "--rm", "--pull=never", "--network=none", "--memory", "768m",
+                               "--cpus", "2", "--entrypoint", "python", "-v", f"{self.evidence}:/evidence:ro",
+                               "-v", f"{self.lake}:/data/lake:ro",
+                               "-v", f"{ROOT / 'analytics/duckdb/src'}:/app/src:ro", self.images["duckdb"],
+                               "-m", "analytics.streaming_trending", "/evidence/streaming-online.json",
+                               "--lake", "/data/lake", *(("--iceberg",) if self.iceberg else ())).stdout
+            stream_report = json.loads(raw_report)
+            full["feature_parity"]["streaming"] = stream_report
+            full["feature_parity"]["streaming_input"] = self.artifact(streaming_input)
         pit = self.pit_probe(plan, full["feature_parity"]) if self.iceberg and self.phase >= 9 else None
         if self.iceberg:
             self.call("stop", "ingestion-serving-api", "mongodb", "redis")
@@ -659,6 +697,10 @@ class Collection:
                     trending_full_silver_mae=None,
                     summary=self.artifact(write(self.evidence / "duckdb-summary.json", full["olap_summary"])),
                     parity=self.artifact(write(self.evidence / "duckdb-parity.json", parity)))
+        if stream_report:
+            for field in ("trending_deltas", "trending_mae", "trending_max_abs_delta",
+                          "trending_full_silver_mae", "late_beyond_watermark"):
+                duck[field] = stream_report[field]
         return dict(index=index, started_at=started, k6=mixed, k6_batch_slo=batch, spark=spark,
                     duckdb=duck, memory=memory, cdc=cdc, ml=ml, chaos=None)
 
@@ -720,17 +762,31 @@ def main(argv=None):
     output = args.out.resolve()
     directory = output if len(releases) == 2 else output.parent
     paths = {r: directory / f"{r}.json" if len(releases) == 2 else output for r in releases}
-    if args.phase == 11:
-        target_parent = next(path for path in (directory, *directory.parents) if path.exists())
-        if min(shutil.disk_usage(path).free for path in ("/", ROOT, target_parent)) <= 20_000_000_000:
-            print("DEFERRED: Phase 11 requires more than 20 GB free on the local filesystems.", file=sys.stderr)
+    streaming_suite = args.suite == "streaming"
+    if streaming_suite or args.phase == 11:
+        ready, message = check_streaming(ROOT / "data/lake", ROOT / "benchmarks/raw", directory, args.fixture.resolve())
+        print(message, file=sys.stderr)
+        if not ready:
             return 2
-        print("Phase 11 streaming collection is unavailable in this harness.", file=sys.stderr)
-        return 2
+        if not streaming_suite or args.smoke:
+            print("Phase 11 requires --suite streaming and measured runs.", file=sys.stderr)
+            return 2
+        if any(not path.is_file() for path in paths.values()):
+            print("DEFERRED Phase 11 | collect against existing Phase 10 release baselines in --out", file=sys.stderr)
+            return 2
+        # Streaming runs reuse Phase 8 Silver publication. Phase 9/10 evidence stays in the core suite.
+        args.phase = 8
     try:
-        require(args.suite == "core", "Streaming collection is available only in Phase 11")
+        core_baselines = {}
+        if streaming_suite:
+            for release, path in paths.items():
+                read(path, release, True)
+                core_baselines[release] = json.loads(path.read_bytes())
         require(args.smoke or args.runs >= 3, "Measured baselines require at least three runs per release")
-        plan, workload, dirty = fixture(args.fixture.resolve(), args.smoke, args.phase)
+        plan, workload, dirty = fixture(args.fixture.resolve(), args.smoke, args.phase, streaming_suite)
+        if streaming_suite:
+            require(len(plan["batch"]) >= 20 and len(plan["mixed"]) >= 80,
+                    "Streaming fixture needs at least 20 batch and 80 mixed iterations for the 100-VU tier")
         require(not any(path in {args.fixture.resolve() / "events.jsonl", args.fixture.resolve() / "events.manifest.json"}
                         for path in paths.values()), "Output overlaps the fixture")
         refs = {key: shell("git", "rev-parse", f"{REFS[key]}^{{commit}}").stdout.strip() for key in releases}
@@ -761,6 +817,18 @@ def main(argv=None):
         docker_version = shell("docker", "version", "--format", "{{.Server.Version}}", timeout=15).stdout.strip()
         images = {role: shell("docker", "image", "inspect", "--format", "{{.Id}}", image, timeout=15).stdout.strip()
                   for role, image in IMAGES.items()}
+        if streaming_suite and "v2" in releases:
+            compose = ("docker", "compose", "--env-file", "/dev/null",
+                       "-f", str(ROOT / "benchmarks/compose.core.yml"),
+                       "-f", str(ROOT / "benchmarks/streaming.compose.yml"), "--profile", "streaming-v2")
+            shell(*compose, "pull", "redpanda", "streaming-redis", timeout=300)
+            shell(*compose, "build", "streaming-bridge", timeout=300)
+            for role, image in (("redpanda", "docker.redpanda.com/redpandadata/redpanda:v25.3.11"),
+                                ("streaming-redis", "redis:7.4-alpine"),
+                                ("streaming-worker", "polyglot-streaming-v2:local")):
+                images[role] = shell("docker", "image", "inspect", "--format", "{{.Id}}", image,
+                                     timeout=15).stdout.strip()
+            images["streaming-bridge"] = images["streaming-worker"]
         if args.phase >= 9:
             images["ml"] = shell("docker", "image", "inspect", "--format", "{{.Id}}", ML_IMAGE, timeout=15).stdout.strip()
             if "v2" in releases:
@@ -822,38 +890,65 @@ def main(argv=None):
                                        "harness_js_sha256": sha256(script_path),
                                        "plan_sha256": sha256(plan_path),
                                        "git_dirty": release == "v2" and bool(shell("git", "status", "--porcelain").stdout)}
-                results[release] = dict(schema_version=1, release=release, git_ref=REFS[release],
-                                        commit_sha=refs[release],
-                                        release_image_digests={key: images[key] for key in image_names},
-                                        suites=[dict(name="core", workload=workload, environment=env, runs=[])])
-            for index in range(1, args.runs + 1):
-                for release in (releases if index % 2 else reversed(releases)):
-                    print(f"Collecting paired run {index}/{args.runs} for {release} ({run_id})", flush=True)
-                    disk("/", 900)
-                    evidence = rawdir / f"{release}-{index}"
-                    evidence.mkdir()
-                    collectors = Collection(temp / release, temp, evidence, paths[release], release, images, False, args.phase, args.model_dir)
-                    try:
-                        run = collectors.run(index, plan, dirty, provenance[release])
-                    finally:
-                        collectors.close()
-                    if args.phase == 10 and release == "v2":
-                        from chaos import FIXTURE, isolated_run
-                        report = isolated_run(f"phase10-chaos-{uuid.uuid4().hex[:12]}",
-                                              FIXTURE, evidence / "chaos-evidence",
-                                              collectors.source, collectors.jar, images)
-                        require(report["fixture_sha256"] == plan["chaos_fixture_sha256"], "Chaos fixture changed")
-                        fields = ("redis_rebuild_mttr_ms", "cold_missing_event_ids", "resume_missing_event_ids",
-                                  "post_recovery_parity_discrepancies", "duplicate_side_effects")
-                        run["chaos"] = {key: report[key] for key in fields}
-                        run["chaos"]["report"] = collectors.artifact(write(evidence / "chaos.json", report))
-                    results[release]["suites"][0]["runs"].append(run)
-                if args.phase >= 8 and len(releases) == 2:
-                    inputs = [sha256(rawdir / f"{release}-{index}" / "bronze-inputs.json") for release in releases]
-                    require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
-                    reports = [json.loads((rawdir / f"{release}-{index}" / "cutover.json").read_bytes())
-                               for release in releases]
-                    require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
+                if streaming_suite:
+                    results[release] = core_baselines[release]
+                    results[release]["suites"] = [s for s in results[release]["suites"] if s["name"] == "core"]
+                    results[release]["release_image_digests"].update({
+                        key: images[key] for key in streaming.ROLE_LIMITS if release == "v2"
+                    })
+                    provenance[release]["streaming_commit_sha"] = refs[release]
+                    if release == "v2":
+                        provenance[release]["streaming_image_sha"] = images["streaming-worker"]
+                else:
+                    results[release] = dict(schema_version=1, release=release, git_ref=REFS[release],
+                                            commit_sha=refs[release],
+                                            release_image_digests={key: images[key] for key in image_names},
+                                            suites=[dict(name="core", workload=workload, environment=env, runs=[])])
+            for tier in ((50, 100) if streaming_suite else (0,)):
+                suites = {}
+                for release in releases:
+                    if not tier:
+                        suites[release] = results[release]["suites"][0]
+                        continue
+                    tier_env = {**env, "aggregate_limits": {"cpus": 11, "ram_bytes": 5760 * MIB}}
+                    if release == "v2":
+                        tier_env["per_role_limits"] = {
+                            **env["per_role_limits"],
+                            **{key: {"cpus": cores, "ram_bytes": ram * MIB}
+                               for key, (cores, ram) in streaming.ROLE_LIMITS.items()},
+                        }
+                    suites[release] = dict(name=f"streaming-{tier}", environment=tier_env, runs=[],
+                                           workload={**workload, "mixed_vus": tier * 4 // 5, "batch_vus": tier // 5})
+                    results[release]["suites"].append(suites[release])
+                for index in range(1, args.runs + 1):
+                    for release in (releases if index % 2 else reversed(releases)):
+                        print(f"Collecting {suites[release]['name']} run {index}/{args.runs} for {release} ({run_id})", flush=True)
+                        disk("/", 900)
+                        evidence = rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}"
+                        evidence.mkdir()
+                        collectors = Collection(temp / release, temp, evidence, paths[release], release, images,
+                                                False, args.phase, args.model_dir, tier)
+                        try:
+                            run = collectors.run(index, plan, dirty, provenance[release])
+                        finally:
+                            collectors.close()
+                        if args.phase == 10 and release == "v2":
+                            from chaos import FIXTURE, isolated_run
+                            report = isolated_run(f"phase10-chaos-{uuid.uuid4().hex[:12]}",
+                                                  FIXTURE, evidence / "chaos-evidence",
+                                                  collectors.source, collectors.jar, images)
+                            require(report["fixture_sha256"] == plan["chaos_fixture_sha256"], "Chaos fixture changed")
+                            fields = ("redis_rebuild_mttr_ms", "cold_missing_event_ids", "resume_missing_event_ids",
+                                      "post_recovery_parity_discrepancies", "duplicate_side_effects")
+                            run["chaos"] = {key: report[key] for key in fields}
+                            run["chaos"]["report"] = collectors.artifact(write(evidence / "chaos.json", report))
+                        suites[release]["runs"].append(run)
+                    if args.phase >= 8 and len(releases) == 2:
+                        inputs = [sha256(rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}" / "bronze-inputs.json") for release in releases]
+                        require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
+                        reports = [json.loads((rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}" / "cutover.json").read_bytes())
+                                   for release in releases]
+                        require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
             for release in releases:
                 validate(results[release], "Baseline", "root", directory, True)
             for release in releases:

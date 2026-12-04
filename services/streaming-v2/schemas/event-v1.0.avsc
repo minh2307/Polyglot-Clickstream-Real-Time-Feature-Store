@@ -1,0 +1,18 @@
+{
+  "type": "record",
+  "name": "EventEnvelopeV1",
+  "namespace": "com.clickstream.streaming",
+  "fields": [
+    {"name": "event_id", "type": "string"},
+    {"name": "schema_version", "type": "string"},
+    {"name": "session_id", "type": "string"},
+    {"name": "user_id", "type": "string"},
+    {"name": "event_type", "type": "string"},
+    {"name": "source", "type": "string"},
+    {"name": "event_timestamp_ms", "type": "long"},
+    {"name": "ingested_at_ms", "type": "long"},
+    {"name": "payload_json", "type": "string"},
+    {"name": "context_json", "type": ["null", "string"], "default": null},
+    {"name": "trace_id", "type": ["null", "string"], "default": null}
+  ]
+}

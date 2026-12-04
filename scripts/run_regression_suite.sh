@@ -17,7 +17,11 @@ MAVEN_LOG=$(mktemp)
 mkdir -p benchmarks/raw
 PHASE8_FIXTURE=$(mktemp -d "$(pwd)/benchmarks/raw/phase8-ci.XXXXXX")
 
+PHASE11_REDIS=""
 cleanup() {
+  if [[ -n "$PHASE11_REDIS" ]]; then
+    docker stop "$PHASE11_REDIS" >/dev/null || true
+  fi
   rm -f "$MAVEN_LOG"
   rm -rf -- "$PHASE8_FIXTURE"
   "${compose[@]}" down --volumes --remove-orphans >/dev/null
@@ -102,6 +106,24 @@ if [ "${RUN_PHASE10_CHAOS:-0}" = "1" ]; then
     --out "$phase10_evidence/chaos.json"
   scripts/chaos_verify.sh --project "phase10-chaos-ci-$$" --fixture benchmarks/fixtures/phase10 \
     --out "$phase10_evidence/chaos.json" --execute
+fi
+
+if [ "${RUN_PHASE11_TESTS:-0}" = "1" ]; then
+  echo "=== Phase 11 streaming unit and schema tests ==="
+  PHASE11_REDIS=$(docker run --rm -d --pull never -m 256m --cpus 0.5 \
+    -p 127.0.0.1::6379 redis:7-alpine redis-server --appendonly yes --appendfsync always)
+  for attempt in {1..20}; do
+    if docker exec "$PHASE11_REDIS" redis-cli PING 2>/dev/null | grep -qx PONG; then
+      break
+    fi
+    sleep 1
+  done
+  address=$(docker port "$PHASE11_REDIS" 6379)
+  STREAM_TEST_REDIS_URL="redis://$address" \
+    "${PHASE11_PYTHON:-python3}" -m unittest discover -s services/streaming-v2/tests -v
+  docker stop "$PHASE11_REDIS" >/dev/null
+  PHASE11_REDIS=""
+  bash scripts/verify_streaming_v2.sh
 fi
 
 echo "=== ALL REGRESSION SUITES PASSED ==="

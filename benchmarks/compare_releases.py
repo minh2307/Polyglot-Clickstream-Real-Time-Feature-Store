@@ -9,9 +9,10 @@ import json
 import math
 from pathlib import Path
 import re
-import shutil
 from statistics import median
 import sys
+
+from streaming_preflight import ROOT, check as check_streaming
 
 SCHEMAS = {
     "Artifact": "path:str sha256:sha",
@@ -120,8 +121,10 @@ def unique_keys(pairs):
     return result
 
 
-def read(path, release, strict):
+def read(path, release, strict, include_streaming=True):
     baseline = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+    if not include_streaming:
+        baseline["suites"] = [suite for suite in baseline["suites"] if suite["name"] == "core"]
     validate(baseline, "Baseline", release, path.parent, strict)
     require(baseline["schema_version"] == 1 and baseline["release"] == release, f"Incompatible {release} header")
     suites = {suite["name"]: suite for suite in baseline["suites"]}
@@ -136,9 +139,15 @@ def read(path, release, strict):
         workload = suite["workload"]
         environment = suite["environment"]
         require(set(ROLES) <= environment["per_role_limits"].keys(), f"{release}/{name} missing role limits")
-        if name == "core":
-            require((workload["mixed_vus"], workload["batch_vus"], workload["batch_size"]) == (8, 2, 50),
-                    f"{release}/{name} has incorrect mixed workload")
+        tier = 10 if name == "core" else int(name.split("-")[-1])
+        require((workload["mixed_vus"], workload["batch_vus"], workload["batch_size"]) ==
+                (tier * 4 // 5, tier // 5, 50), f"{release}/{name} has incorrect mixed workload")
+        if tier != 10 and release == "v2":
+            streaming_roles = ("redpanda", "streaming-redis", "streaming-bridge", "streaming-worker")
+            require(set(streaming_roles) <= environment["per_role_limits"].keys(), "Missing streaming role limits")
+            limits = [environment["per_role_limits"][role] for role in streaming_roles]
+            require(sum(limit["ram_bytes"] for limit in limits) <= 3072 * 1024**2
+                    and sum(limit["cpus"] for limit in limits) <= 3, "Exceeded streaming resource limits")
         for run in suite["runs"]:
             require((run["k6_batch_slo"] is not None) == (name == "core"), f"{release}/{name} invalid k6_batch_slo")
             require(all(run["k6"][route]["samples"] > 0 for route in ROUTES)
@@ -162,6 +171,14 @@ def read(path, release, strict):
                         f"{release}/{name} inconsistent {label} rate")
             require(duck["exact_parity_passed"] == (duck["exact_discrepancy_count"] == 0),
                     f"{release}/{name} inconsistent parity result")
+            if strict and tier != 10:
+                report = json.loads((path.parent / duck["parity"]["path"]).read_bytes())
+                validate(report["streaming_input"], "Artifact", f"{release}/{name} streaming input", path.parent, True)
+                raw = json.loads((path.parent / report["streaming_input"]["path"]).read_bytes())
+                fields = ("trending_deltas", "trending_mae", "trending_max_abs_delta",
+                          "trending_full_silver_mae", "late_beyond_watermark")
+                require(raw["as_of"] == duck["as_of"] and all(report["streaming"][key] == duck[key] for key in fields),
+                        f"{release}/{name} streaming evidence does not match its metrics")
     return suites
 
 
@@ -175,8 +192,15 @@ def match(base, candidate):
                 {k: v for k, v in re.items() if k != "per_role_limits"}, f"{name} environment mismatch")
         ll, rl = le["per_role_limits"], re["per_role_limits"]
         different = ll.keys() ^ rl.keys()
-        require((not different or (name.startswith("streaming-") and different == {"broker"} and "broker" in rl))
+        optional_roles = {"redpanda", "streaming-redis", "streaming-bridge", "streaming-worker"}
+        require((not different or (name.startswith("streaming-") and different == optional_roles and different <= rl.keys()))
                 and all(ll[role] == rl[role] for role in ll.keys() & rl.keys()), f"{name} per-role limits mismatch")
+        if name.startswith("streaming-"):
+            for a, b in zip(left["runs"], right["runs"], strict=True):
+                require(a["duckdb"]["as_of"] == b["duckdb"]["as_of"]
+                        and [(r["product_id"], r["offline_score"]) for r in a["duckdb"]["trending_deltas"]] ==
+                            [(r["product_id"], r["offline_score"]) for r in b["duckdb"]["trending_deltas"]],
+                        f"{name} offline eligibility or cutoff differs")
         require([r["index"] for r in left["runs"]] == [r["index"] for r in right["runs"]], f"{name} run order mismatch")
         previous_end = None
         previous_first = None
@@ -329,7 +353,9 @@ def compare(base, candidate, phase):
             checks.extend(core(name))
             for field in ("trending_mae", "trending_max_abs_delta"):
                 checks.append(metric(name, f"duckdb.{field}", "điểm", target=100, limit=0, inclusive=True, required=True))
-            checks.append(metric(name, "k6.combined_events_per_sec", "event/s", higher=True, target=10))
+            checks.append(metric(name, "k6.combined_events_per_sec", "event/s", higher=True, target=10, required=True))
+            metric(name, "duckdb.late_beyond_watermark", "mục", required=True, report=True)
+            metric(name, "duckdb.trending_full_silver_mae", "điểm", required=True, report=True)
     return all(checks), rows
 
 
@@ -379,14 +405,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.phase == 11:
-            paths = (Path("/"), args.baseline.parent, args.candidate.parent, args.out.parent)
-            if any(shutil.disk_usage(next(p for p in (path, *path.parents) if p.exists())).free <= 20_000_000_000
-                   for path in paths):
-                print("DEFERRED: Phase 11 requires more than 20 GB free on each local filesystem.", file=sys.stderr)
+            ready, message = check_streaming(ROOT / "data/lake", args.baseline.resolve().parent,
+                                             args.candidate.resolve().parent, args.out.resolve().parent)
+            if not ready:
+                print(message, file=sys.stderr)
+                return 2
+            required = {"streaming-50", "streaming-100"}
+            if any(not path.is_file() or not required <= {s["name"] for s in json.loads(path.read_bytes())["suites"]}
+                   for path in (args.baseline, args.candidate)):
+                print("DEFERRED Phase 11 | missing matched streaming-50 and streaming-100 evidence", file=sys.stderr)
                 return 2
         strict = args.artifact_check == "strict"
-        base = read(args.baseline, "v1", strict)
-        candidate = read(args.candidate, "v2", strict)
+        base = read(args.baseline, "v1", strict, include_streaming=args.phase == 11)
+        candidate = read(args.candidate, "v2", strict, include_streaming=args.phase == 11)
         match(base, candidate)
         passed, rows = compare(base, candidate, args.phase)
         if strict and args.phase >= 9:

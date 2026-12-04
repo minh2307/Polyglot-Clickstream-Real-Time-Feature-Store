@@ -72,6 +72,7 @@ services:
     mem_limit: 256m
     cpus: 1
   cdc-cold-consumer:
+    user: "${BENCH_LAKE_OWNER:-1000:1000}"
     depends_on:
       mongo-init:
         condition: service_completed_successfully
