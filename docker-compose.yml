@@ -254,8 +254,11 @@ services:
       - --kafka-addr=internal://0.0.0.0:9092
       - --advertise-kafka-addr=internal://redpanda:9092
       - --schema-registry-addr=internal://0.0.0.0:8081
-      - --set=redpanda.write_caching_default=disabled
-      - --set=redpanda.auto_create_topics_enabled=false
+      # rpk v25.3 parses --set and its value as separate arguments.
+      - --set
+      - redpanda.write_caching_default=disabled
+      - --set
+      - redpanda.auto_create_topics_enabled=false
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     mem_limit: 1792m

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class StreamingCiScriptTest(unittest.TestCase):
-    def run_script(self, gate=0, smoke=0):
+    def run_script(self, gate=0, smoke=0, startup=0):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             # Fake executables exercise shell orchestration without contacting Docker.
@@ -28,6 +28,7 @@ exit "$TEST_SMOKE"
 ''',
                 "docker": '''#!/bin/bash
 echo "docker $*" >&2
+if [[ "$*" == *"--wait-timeout 120"* ]]; then exit "$TEST_START"; fi
 if [[ "$*" == *"port ingestion-serving-api"* ]]; then echo "127.0.0.1:18080"; fi
 ''',
             }.items():
@@ -36,7 +37,8 @@ if [[ "$*" == *"port ingestion-serving-api"* ]]; then echo "127.0.0.1:18080"; fi
                 executable.chmod(0o755)
             return subprocess.run(["bash", str(ROOT / "scripts/verify_streaming_v2.sh")],
                                   env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                                       "TEST_GATE": str(gate), "TEST_SMOKE": str(smoke)},
+                                       "TEST_GATE": str(gate), "TEST_SMOKE": str(smoke),
+                                       "TEST_START": str(startup)},
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
 
     def test_deferred_never_contacts_docker(self):
@@ -52,6 +54,16 @@ if [[ "$*" == *"port ingestion-serving-api"* ]]; then echo "127.0.0.1:18080"; fi
         self.assertLess(output.index("python readiness.py"), output.index("--wait-timeout 150"))
         self.assertLess(output.index("Traceback smoke sentinel"), output.index("Failure diagnostics"))
         self.assertLess(output.index("FAILED exit=9"), output.index("down --volumes"))
+
+    def test_startup_failure_precedes_bounded_streaming_logs_and_teardown(self):
+        result = self.run_script(startup=1)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        output = result.stdout
+        logs = "logs --no-color --tail 80 redpanda streaming-redis streaming-bridge streaming-worker"
+        self.assertLess(output.index("FAILED exit=1"), output.index(logs))
+        self.assertLess(output.index(logs), output.index("down --volumes"))
+        self.assertNotIn("--exit-code-from mongo-init", output)
+        self.assertNotIn("Traceback smoke sentinel", output)
 
 
 class StreamingPreflightTest(unittest.TestCase):

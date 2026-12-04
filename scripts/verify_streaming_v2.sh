@@ -28,7 +28,7 @@ cleanup() {
   if [[ "$status" != 0 ]]; then
     step "Failure diagnostics (test traceback above)" >&2
     "${compose[@]}" ps -a >&2 || true
-    "${compose[@]}" logs --no-color >&2 || true
+    "${compose[@]}" logs --no-color --tail 80 redpanda streaming-redis streaming-bridge streaming-worker >&2 || true
   fi
   step "Tearing down $project (exit=$status)"
   "${compose[@]}" down --volumes --remove-orphans || true
