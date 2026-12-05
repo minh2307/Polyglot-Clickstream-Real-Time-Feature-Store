@@ -80,6 +80,13 @@ def shell(*args, env=None, timeout=180, ok=(0,)):
     return result
 
 
+def resolve_commit(ref):
+    local = shell("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", ok=(0, 1))
+    if local.returncode == 0:
+        return local.stdout.strip()
+    return shell("git", "rev-parse", "--verify", f"refs/remotes/origin/{ref}^{{commit}}").stdout.strip()
+
+
 def disk(path, reserve_mib=0):
     require(shutil.disk_usage(path).free >= (4608 + reserve_mib) * MIB,
             f"Disk preflight for {path} requires {4608 + reserve_mib} MiB free")
@@ -801,7 +808,7 @@ def main(argv=None):
                     "Streaming fixture needs at least 20 batch and 80 mixed iterations for the 100-VU tier")
         require(not any(path in {args.fixture.resolve() / "events.jsonl", args.fixture.resolve() / "events.manifest.json"}
                         for path in paths.values()), "Output overlaps the fixture")
-        refs = {key: shell("git", "rev-parse", f"{REFS[key]}^{{commit}}").stdout.strip() for key in releases}
+        refs = {key: resolve_commit(REFS[key]) for key in releases}
         require(not directory.is_relative_to(ROOT / "data/lake"), "Output must be outside the default lake")
         directory.mkdir(parents=True, exist_ok=True)
         if args.smoke:
