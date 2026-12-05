@@ -35,23 +35,30 @@ class SimulatorOptions:
     seed: int = 42
 
 
-def _new_event_id() -> str:
-    return f"evt_{uuid.uuid4().hex[:20]}"
-
-
 def _iso_z(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+def generate_events(
+    options: SimulatorOptions,
+    now_utc: datetime | None = None,
+    *,
+    deterministic_limit: int | None = None,
+) -> list[dict[str, Any]]:
     """Generates multi-step user journeys spanning all 7 client event types."""
     rng = random.Random(options.seed)
     base_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     generated: list[dict[str, Any]] = []
 
+    id_rng = random.Random(options.seed)
+    def new_id() -> str:
+        if deterministic_limit is None:
+            return uuid.uuid4().hex
+        return f"{id_rng.getrandbits(128):032x}"
+
     for s_idx in range(options.sessions):
         user_id = f"user_sim_{(s_idx % max(1, options.user_pool_size)) + 1:03d}"
-        session_id = f"sess_sim_{options.seed}_{s_idx + 1:04d}_{uuid.uuid4().hex[:6]}"
+        session_id = f"sess_sim_{options.seed}_{s_idx + 1:04d}_{new_id()[:6]}"
         source = rng.choice(PUBLIC_SOURCES)
 
         # Keep timestamps within the past 45 minutes by default, with optional 6-15 min lag.
@@ -76,7 +83,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
         keyword, result_count = rng.choice(SEARCH_TERMS)
         generated.append(
             {
-                "event_id": _new_event_id(),
+                "event_id": f"evt_{new_id()[:20]}",
                 "schema_version": "1.0",
                 "event_type": "search_query",
                 "source": source,
@@ -90,7 +97,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
         if rng.random() < 0.6:
             generated.append(
                 {
-                    "event_id": _new_event_id(),
+                    "event_id": f"evt_{new_id()[:20]}",
                     "schema_version": "1.0",
                     "event_type": "filter_applied",
                     "source": source,
@@ -107,7 +114,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
         for item in viewed:
             generated.append(
                 {
-                    "event_id": _new_event_id(),
+                    "event_id": f"evt_{new_id()[:20]}",
                     "schema_version": "1.0",
                     "event_type": "product_view",
                     "source": source,
@@ -131,7 +138,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
             qty = rng.randint(1, 2)
             generated.append(
                 {
-                    "event_id": _new_event_id(),
+                    "event_id": f"evt_{new_id()[:20]}",
                     "schema_version": "1.0",
                     "event_type": "add_to_cart",
                     "source": source,
@@ -153,7 +160,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
             if qty == 2 and rng.random() < 0.3:
                 generated.append(
                     {
-                        "event_id": _new_event_id(),
+                        "event_id": f"evt_{new_id()[:20]}",
                         "schema_version": "1.0",
                         "event_type": "remove_from_cart",
                         "source": source,
@@ -174,7 +181,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
                 ]
                 generated.append(
                     {
-                        "event_id": _new_event_id(),
+                        "event_id": f"evt_{new_id()[:20]}",
                         "schema_version": "1.0",
                         "event_type": "checkout_started",
                         "source": source,
@@ -188,7 +195,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
                 if rng.random() < 0.70:
                     generated.append(
                         {
-                            "event_id": _new_event_id(),
+                            "event_id": f"evt_{new_id()[:20]}",
                             "schema_version": "1.0",
                             "event_type": "checkout_completed",
                             "source": source,
@@ -196,7 +203,7 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
                             "session_id": session_id,
                             "event_timestamp": next_ts(),
                             "payload": {
-                                "order_id": f"ord_{uuid.uuid4().hex[:12]}",
+                                "order_id": f"ord_{new_id()[:12]}",
                                 "total_amount": float(cart_total),
                                 "item_count": qty,
                                 "items": checkout_items,
@@ -209,5 +216,8 @@ def generate_events(options: SimulatorOptions, now_utc: datetime | None = None) 
 
         if options.duplicate_ratio > 0 and generated and rng.random() < options.duplicate_ratio:
             generated.append(dict(generated[-1]))
+
+        if deterministic_limit is not None and len(generated) >= deterministic_limit:
+            break
 
     return generated

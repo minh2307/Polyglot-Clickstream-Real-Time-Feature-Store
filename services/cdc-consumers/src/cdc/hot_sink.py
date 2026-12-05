@@ -14,6 +14,7 @@ from redis.exceptions import RedisError, ResponseError
 from .change_stream_runner import ChangeEventRecord
 from .checkpoints import CheckpointStore, DeadLetterRepository
 from .logging_utils import log_event
+from .tracing import event_trace
 
 LUA_SCRIPT_PATH = Path(__file__).parent / "lua" / "process_event.lua"
 ONLINE_REPLAY_HORIZON_SEC = 259_200  # 72 hours per [P0-04]
@@ -115,7 +116,7 @@ class HotRedisSink:
                         logging.INFO,
                         "Skipped 1h online window for late-arriving event",
                         consumer=self._consumer_name,
-                        event_id=event_id,
+                        trace_id=event_trace(doc),
                     )
                 break
             except ResponseError as exc:
@@ -127,8 +128,7 @@ class HotRedisSink:
                         logging.CRITICAL,
                         "Redis OOM under noeviction; halting checkpoint progression",
                         consumer=self._consumer_name,
-                        event_id=event_id,
-                        error=err_msg,
+                        trace_id=event_trace(doc),
                     )
                     raise
                 if "INVALID_LUA_INPUT" in err_msg:
@@ -177,6 +177,9 @@ class HotRedisSink:
         lua_ev: dict[str, Any] = {
             "key_prefix": self._key_prefix,
             "event_id": doc["event_id"],
+            "trace_id": event_trace(doc),
+            "ingested_ms": to_epoch_ms(doc.get("ingested_at") or doc["event_timestamp"]),
+            "observe_live": self._commit_checkpoints,
             "event_type": event_type,
             "user_id": doc["user_id"],
             "session_id": doc["session_id"],
@@ -224,7 +227,6 @@ class HotRedisSink:
             logging.ERROR,
             "Routed hot-consumer poison event to DLQ",
             consumer=self._consumer_name,
-            event_id=event_id,
+            trace_id=event_trace(doc),
             error_type=err_type,
-            error=err_msg,
         )

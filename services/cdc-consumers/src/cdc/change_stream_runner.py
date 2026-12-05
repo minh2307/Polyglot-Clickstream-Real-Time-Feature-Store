@@ -1,9 +1,11 @@
 """Reusable MongoDB Change Stream runner with resume tokens, Oplog error detection, and graceful stop."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import logging
 import time
 from typing import Any, Callable, Optional, Protocol
+from bson.json_util import dumps
 from pymongo.database import Database
 from pymongo.errors import OperationFailure, PyMongoError
 from .checkpoints import CheckpointStore
@@ -78,6 +80,7 @@ class ChangeStreamRunner:
                 logging.INFO,
                 "Resuming Change Stream from checkpoint",
                 consumer=self._consumer_name,
+                resume_token_sha256=sha256(dumps(resume_token, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
             )
         else:
             log_event(

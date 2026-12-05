@@ -1,0 +1,73 @@
+name: Regression CI
+
+on:
+  push:
+    branches: [main, release/v2.0]
+  pull_request:
+    branches: [main, release/v2.0]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    name: Compose and regression suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate Compose configuration
+        run: |
+          docker compose --env-file /dev/null --profile '*' config --quiet
+          docker compose --env-file /dev/null --profile observability config --quiet
+          docker run --rm --entrypoint /bin/promtool \
+            -v "$PWD/infra/monitoring:/etc/prometheus:ro" prom/prometheus:v3.5.0 \
+            check config /etc/prometheus/prometheus.yml
+          docker compose --env-file /dev/null -f benchmarks/compose.core.yml config --quiet
+          docker compose --env-file /dev/null -f benchmarks/compose.core.yml \
+            -f benchmarks/streaming.compose.yml --profile streaming-v2 config --quiet
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-${{ hashFiles('services/ingestion-serving-api/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-maven-
+
+      - name: Build regression images with pinned Iceberg runtimes
+        run: |
+          docker compose --env-file /dev/null -f benchmarks/compose.core.yml pull mongodb redis
+          docker pull maven:3.9.9-eclipse-temurin-21-alpine
+          docker build -t polyglot-cdc-consumers:latest services/cdc-consumers
+          docker build -t polyglot-spark-etl:latest pipelines/spark-etl
+          docker build -t polyglot-duckdb-analytics:latest analytics/duckdb
+          docker build -t polyglot-simulator:latest tools/simulator
+          docker build -t polyglot-clickstream-api:latest services/ingestion-serving-api
+          docker build -t polyglot-ml-inference:latest services/ml-inference
+          docker build --target training -t polyglot-ml-training:latest services/ml-inference
+
+      - name: Set up Python for Phase 11 tests
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Phase 11 test dependencies
+        run: python -m pip install -r services/streaming-v2/requirements.txt
+
+      - name: Run regression, Phase 10 chaos, and Phase 11 verification
+        env:
+          RUN_PHASE10_CHAOS: "1"
+          RUN_PHASE11_TESTS: "1"
+        run: |
+          mkdir -p "$HOME/.m2"
+          # Share the runner cache with the named volume used by the regression script.
+          docker volume create --driver local \
+            --opt type=none --opt o=bind --opt "device=$HOME/.m2" maven_repo_cache
+          bash scripts/run_regression_suite.sh

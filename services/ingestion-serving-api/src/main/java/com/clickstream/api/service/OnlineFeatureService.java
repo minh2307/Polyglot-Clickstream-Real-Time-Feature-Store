@@ -1,6 +1,7 @@
 package com.clickstream.api.service;
 
 import com.clickstream.api.config.AppProperties;
+import com.clickstream.api.config.ExactTrendingRedis;
 import com.clickstream.api.dto.FeatureResponses.ProductFeatureVector;
 import com.clickstream.api.dto.FeatureResponses.ProductFeaturesResponse;
 import com.clickstream.api.dto.FeatureResponses.RecentViewsResponse;
@@ -11,14 +12,20 @@ import com.clickstream.api.dto.FeatureResponses.UserFeatureVector;
 import com.clickstream.api.dto.FeatureResponses.UserFeaturesResponse;
 import com.clickstream.api.exception.EventValidationException;
 import com.clickstream.api.exception.ResourceNotFoundException;
+import com.clickstream.api.exception.StorageUnavailableException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -29,35 +36,48 @@ import org.springframework.stereotype.Service;
 @Service
 public class OnlineFeatureService {
 
-    private static final long ONE_HOUR_MS = 3_600_000L;
-    private static final long TWENTY_FOUR_HOURS_MS = 86_400_000L;
+    private static final String ONE_HOUR_MS = "3600000";
+    private static final String TWENTY_FOUR_HOURS_MS = "86400000";
     private static final int TRENDING_BUCKETS_1H = 13;
     private static final long BUCKET_STEP_SEC = 300L;
 
     private final StringRedisTemplate redisTemplate;
     private final AppProperties properties;
+    private Supplier<StringRedisTemplate> exactRedis;
     private final Clock clock;
     private final DefaultRedisScript<List> trendingScript;
+    private final DefaultRedisScript<List> rollingScript;
+    private final DefaultRedisScript<List> exactTrendingScript;
 
     public OnlineFeatureService(
             StringRedisTemplate redisTemplate,
             AppProperties properties,
             Clock clock) {
         this.redisTemplate = redisTemplate;
+        this.exactRedis = () -> redisTemplate;
         this.properties = properties;
         this.clock = clock;
         this.trendingScript = new DefaultRedisScript<>();
         this.trendingScript.setLocation(new ClassPathResource("lua/query_trending_1h.lua"));
         this.trendingScript.setResultType(List.class);
+        this.exactTrendingScript = new DefaultRedisScript<>();
+        this.exactTrendingScript.setLocation(new ClassPathResource("lua/query_trending_exact.lua"));
+        this.exactTrendingScript.setResultType(List.class);
+        this.rollingScript = new DefaultRedisScript<>();
+        this.rollingScript.setLocation(new ClassPathResource("lua/query_rolling_features.lua"));
+        this.rollingScript.setResultType(List.class);
+    }
+
+    @Autowired
+    void configureExactRedis(ObjectProvider<ExactTrendingRedis> store) {
+        this.exactRedis = () -> {
+            ExactTrendingRedis configured = store.getIfAvailable();
+            return configured == null ? redisTemplate : configured.template();
+        };
     }
 
     public TrendingProductsResponse getTrendingProducts(String window, int limit) {
-        if (!"1h".equalsIgnoreCase(window)) {
-            throw new EventValidationException("VALIDATION_ERROR", "Only window=1h is supported");
-        }
-        if (limit < 1 || limit > 50) {
-            throw new EventValidationException("VALIDATION_ERROR", "limit must be between 1 and 50");
-        }
+        validateTrending(window, limit);
 
         Instant now = Instant.now(clock);
         long nowSec = now.getEpochSecond();
@@ -79,16 +99,56 @@ public class OnlineFeatureService {
                 String.valueOf(limit)
         );
 
+        return new TrendingProductsResponse("1h", "5m_bucket_13_approx", now, trendingItems(raw, 0));
+    }
+
+    public TrendingProductsResponse getExactTrendingProducts(String window, int limit, String requestedCutoff) {
+        validateTrending(window, limit);
+        Instant explicit;
+        String endMillis;
+        try {
+            explicit = requestedCutoff == null ? null : Instant.parse(requestedCutoff);
+            endMillis = explicit == null ? "" : Long.toString(explicit.toEpochMilli());
+        } catch (DateTimeParseException | ArithmeticException ex) {
+            throw new EventValidationException("VALIDATION_ERROR", "as_of must be a valid ISO-8601 instant");
+        }
+        String fractional = explicit != null && explicit.getNano() % 1_000_000 != 0 ? "1" : "0";
+        String prefix = properties.getRedis().getKeyPrefix() + "streaming:v2:";
+        List<?> raw;
+        try {
+            raw = exactRedis.get().execute(exactTrendingScript,
+                    List.of(prefix + "ready", prefix + "events", prefix + "cache"),
+                    endMillis, fractional, String.valueOf(limit));
+        } catch (DataAccessException ex) {
+            throw new StorageUnavailableException("Exact trending is unavailable", ex);
+        }
+        if (raw == null || raw.isEmpty()) {
+            throw new StorageUnavailableException("Exact trending cutoff is unavailable", null);
+        }
+        Instant asOf = explicit != null ? explicit : Instant.ofEpochMilli(((Number) raw.getFirst()).longValue());
+        return new TrendingProductsResponse("1h", "event_time_exact_3600s", asOf, trendingItems(raw, 1));
+    }
+
+    private static void validateTrending(String window, int limit) {
+        if (!"1h".equalsIgnoreCase(window)) {
+            throw new EventValidationException("VALIDATION_ERROR", "Only window=1h is supported");
+        }
+        if (limit < 1 || limit > 50) {
+            throw new EventValidationException("VALIDATION_ERROR", "limit must be between 1 and 50");
+        }
+    }
+
+    private static List<TrendingItem> trendingItems(List<?> raw, int start) {
         List<TrendingItem> items = new ArrayList<>();
         if (raw != null) {
             int rank = 1;
-            for (int i = 0; i + 1 < raw.size(); i += 2) {
+            for (int i = start; i + 1 < raw.size(); i += 2) {
                 String productId = String.valueOf(raw.get(i));
                 double score = Double.parseDouble(String.valueOf(raw.get(i + 1)));
                 items.add(new TrendingItem(rank++, productId, score));
             }
         }
-        return new TrendingProductsResponse("1h", "5m_bucket_13_approx", now, items);
+        return items;
     }
 
     public RecentViewsResponse getRecentViews(String userId, int limit) {
@@ -103,24 +163,22 @@ public class OnlineFeatureService {
     public UserFeaturesResponse getUserFeatures(String userId, Instant explicitAsOf) {
         boolean prune = explicitAsOf == null;
         Instant asOf = explicitAsOf != null ? explicitAsOf : Instant.now(clock);
-        long asOfMs = asOf.toEpochMilli();
-        String p = properties.getRedis().getKeyPrefix();
-
-        long views1h = countRollingWindow(p + "feature:user:" + userId + ":views", asOfMs, ONE_HOUR_MS, prune);
-        long searches1h = countRollingWindow(p + "feature:user:" + userId + ":searches", asOfMs, ONE_HOUR_MS, prune);
-        long cartAdds24h = countRollingWindow(p + "feature:user:" + userId + ":cart_adds", asOfMs, TWENTY_FOUR_HOURS_MS, prune);
-
-        return new UserFeaturesResponse(userId, asOf, new UserFeatureVector(views1h, searches1h, cartAdds24h));
+        String prefix = properties.getRedis().getKeyPrefix() + "feature:user:" + userId;
+        List<?> counts = redisTemplate.execute(rollingScript,
+                List.of(prefix + ":views", prefix + ":searches", prefix + ":cart_adds"),
+                Long.toString(asOf.toEpochMilli()), prune ? "1" : "0", ONE_HOUR_MS, ONE_HOUR_MS, TWENTY_FOUR_HOURS_MS);
+        return new UserFeaturesResponse(userId, asOf,
+                new UserFeatureVector(countAt(counts, 0), countAt(counts, 1), countAt(counts, 2)));
     }
 
     public ProductFeaturesResponse getProductFeatures(String productId, Instant explicitAsOf) {
         boolean prune = explicitAsOf == null;
         Instant asOf = explicitAsOf != null ? explicitAsOf : Instant.now(clock);
-        long asOfMs = asOf.toEpochMilli();
-        String p = properties.getRedis().getKeyPrefix();
-
-        long views1h = countRollingWindow(p + "feature:product:" + productId + ":views", asOfMs, ONE_HOUR_MS, prune);
-        long carts1h = countRollingWindow(p + "feature:product:" + productId + ":cart_adds", asOfMs, ONE_HOUR_MS, prune);
+        String prefix = properties.getRedis().getKeyPrefix() + "feature:product:" + productId;
+        List<?> counts = redisTemplate.execute(rollingScript, List.of(prefix + ":views", prefix + ":cart_adds"),
+                Long.toString(asOf.toEpochMilli()), prune ? "1" : "0", ONE_HOUR_MS, ONE_HOUR_MS);
+        long views1h = countAt(counts, 0);
+        long carts1h = countAt(counts, 1);
         double rate = views1h > 0
                 ? BigDecimal.valueOf((double) carts1h / views1h).setScale(4, RoundingMode.HALF_UP).doubleValue()
                 : 0.0;
@@ -164,17 +222,8 @@ public class OnlineFeatureService {
         );
     }
 
-    private long countRollingWindow(String key, long asOfMs, long windowMs, boolean pruneExpired) {
-        long minInclusive = asOfMs - windowMs;
-        if (pruneExpired) {
-            redisTemplate.opsForZSet().removeRangeByScore(
-                    key,
-                    Double.NEGATIVE_INFINITY,
-                    (double) (minInclusive - 1L)
-            );
-        }
-        Long count = redisTemplate.opsForZSet().count(key, minInclusive, asOfMs);
-        return count != null ? count : 0L;
+    private static long countAt(List<?> counts, int index) {
+        return counts == null ? 0 : ((Number) counts.get(index)).longValue();
     }
 
     private static long parseLong(Object raw, long fallback) {

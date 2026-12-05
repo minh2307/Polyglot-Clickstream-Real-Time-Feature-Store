@@ -26,8 +26,10 @@ class CheckpointStore:
         last_event_id: Optional[str],
         events_delta: int,
         cluster_time: Any = None,
+        archive_batch_seq: int | None = None,
     ) -> None:
         now = datetime.now(timezone.utc)
+        archive = {"archive_batch_seq": archive_batch_seq} if archive_batch_seq is not None else {}
         self._col.find_one_and_update(
             {"_id": consumer_name},
             {
@@ -36,6 +38,7 @@ class CheckpointStore:
                     "last_event_id": last_event_id,
                     "last_cluster_time": cluster_time,
                     "updated_at": now,
+                    **archive,
                 },
                 "$inc": {"events_processed": events_delta},
             },

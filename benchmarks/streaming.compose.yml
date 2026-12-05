@@ -1,0 +1,33 @@
+# Overlay for the isolated benchmark and Phase 11 regression projects.
+services:
+  ingestion-serving-api:
+    environment:
+      APP_STREAMING_REDIS_HOST: streaming-redis
+  redpanda:
+    extends: {file: ../docker-compose.yml, service: redpanda}
+    networks: !override [default]
+    restart: "no"
+  streaming-redis:
+    extends: {file: ../docker-compose.yml, service: streaming-redis}
+    networks: !override [default]
+    restart: "no"
+  streaming-bridge:
+    extends: {file: ../docker-compose.yml, service: streaming-bridge}
+    build: ../services/streaming-v2
+    networks: !override [default]
+    restart: "no"
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/${BENCH_DB:-clickstream_regression}?replicaSet=rs0&serverSelectionTimeoutMS=5000
+      MONGO_DB: ${BENCH_DB:-clickstream_regression}
+      STREAM_FIXTURES: "1"
+      STREAM_FIXTURE_FLOOR_MS: ${STREAM_FIXTURE_FLOOR_MS:-0}
+  streaming-worker:
+    extends: {file: ../docker-compose.yml, service: streaming-worker}
+    networks: !override [default]
+    restart: "no"
+    environment:
+      STREAM_FIXTURES: "1"
+      REDIS_KEY_PREFIX: "bench:"
+volumes:
+  redpanda_data:
+  streaming_redis_data:

@@ -1,0 +1,21 @@
+{
+  "catalog": [
+    {"id": "audio", "terms": ["headphones", "wireless headphones", "earbuds", "microphone"]},
+    {"id": "video", "terms": ["webcam", "usb webcam", "camera", "capture card"]},
+    {"id": "desk", "terms": ["standing desk", "desk lamp", "monitor stand", "desk mat"]},
+    {"id": "keyboard", "terms": ["keyboard", "mechanical keyboard", "keycaps", "wireless mouse"]},
+    {"id": "phone", "terms": ["phone case", "usb cable", "usb charger", "phone stand"]},
+    {"id": "watch", "terms": ["watch band", "smartwatch", "fitness tracker", "charging dock"]}
+  ],
+  "development": ["ear phones", "webcamx", "unavailable accessory"],
+  "approved": {"mapping_version": "fixture-v1", "mappings": {"ear phones": "headphones", "webcamx": "webcam"}},
+  "historical": [
+    "headphones", "wireless headphones", "earbuds", "microphone", "webcam", "usb webcam",
+    "camera", "capture card", "standing desk", "desk lamp", "monitor stand", "desk mat", "keyboard",
+    "mechanical keyboard", "keycaps", "wireless mouse", "phone case", "usb cable", "usb charger",
+    "phone stand", "watch band", "smartwatch", "fitness tracker", "ｅａｒ phones", "ＷＥＢＣＡＭＸ",
+    "telephoto lens"
+  ],
+  "held_out": ["ＵＳＢ cable", "desk    lamp", "mechaNICAL keyboard", "watch band", "ＦＩＴＮＥＳＳ tracker",
+               "tripod", "phone case", "voice recorder"]
+}

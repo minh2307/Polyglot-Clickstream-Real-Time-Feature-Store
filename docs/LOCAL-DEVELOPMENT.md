@@ -4,6 +4,7 @@
 
 - Docker Engine / Docker Compose v2 (`docker compose version`)
 - `curl`, `bash`, `python3` (for verification scripts)
+- Disk: preserve 4608 MiB free on `/` and budget image/data growth before running jobs. For streaming, `python3 benchmarks/streaming_preflight.py` requires >20 GB free on each relevant filesystem and ≥8 GiB available RAM; `DEFERRED` means do not start the profile.
 - Host resources: Minimum ~4 GiB free RAM when running `batch` (`spark-etl`, 2048 MiB) or `analytics` (`duckdb-analytics`, 1024 MiB) sequentially.
 
 ## 2. Environment Configuration
@@ -28,7 +29,8 @@ docker compose --profile always-on --profile batch --profile analytics --profile
 
 Start the operational Always-On stack:
 ```bash
-docker compose --profile always-on up -d --build
+APP_REDIS_ENABLED=true APP_ABANDON_WORKER_ENABLED=true \
+  docker compose --profile always-on up -d --build
 ```
 
 Verify infrastructure health:
@@ -55,3 +57,7 @@ docker compose --profile analytics run --rm duckdb-analytics --mode summary --li
 If your Ubuntu workstation runs both `snap.docker.dockerd` (AppArmor `enforce`) and `/usr/bin/dockerd`, `docker stop` / `docker rm -f` on running containers may fail with `permission denied`. Prefer graceful shutdown mechanisms:
 - Spring Boot API: `POST /actuator/shutdown` when enabled locally in isolated verification runs, or let containers exit via `--rm` after finite `--max-events` / `CDC_MAX_RUNTIME_SEC`.
 - Integration tests: pass `TEST_MONGO_URI` and `REDIS_HOST` pointing to the running `clickstream-mongodb` & `clickstream-redis` containers instead of spawning throwaway Testcontainers daemons.
+
+## V2 profiles
+
+Use the [root quickstart](../README.md#safe-quickstart) for Iceberg, PIT, ML, observability, streaming and isolated chaos. Batch and analytics are explicit one-shot jobs; keep only one lake writer active. Current release acceptance and local headroom blockers are recorded in the [release audit](RELEASE-V2.0.0.md).

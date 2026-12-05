@@ -7,7 +7,7 @@ spring:
     name: ingestion-serving-api
   threads:
     virtual:
-      enabled: true
+      enabled: ${APP_VIRTUAL_THREADS_ENABLED:true}
   lifecycle:
     timeout-per-shutdown-phase: 20s
   jackson:
@@ -34,7 +34,12 @@ app:
     connect-timeout-ms: 2000
     socket-timeout-ms: 3000
     server-selection-timeout-ms: 2000
+  rate-limit:
+    enabled: ${APP_RATE_LIMIT_ENABLED:false}
+    capacity: ${APP_RATE_LIMIT_CAPACITY:100}
+    refill-per-second: ${APP_RATE_LIMIT_REFILL_PER_SECOND:100}
   redis:
+    enabled: ${APP_REDIS_ENABLED:false}
     key-prefix: ${REDIS_KEY_PREFIX:}
     trending-cache-ttl-seconds: 10
   abandon:
@@ -44,6 +49,14 @@ app:
     batch-size: 100
 
 management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+      minimum-expected-value:
+        http.server.requests: 1ms
+      maximum-expected-value:
+        http.server.requests: 5s
   endpoints:
     web:
       exposure:
@@ -51,6 +64,8 @@ management:
   endpoint:
     health:
       show-details: always
+      probes:
+        enabled: true
   health:
     mongo:
       enabled: true

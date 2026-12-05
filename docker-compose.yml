@@ -2,7 +2,7 @@ services:
   mongodb:
     image: mongo:7
     container_name: clickstream-mongodb
-    profiles: ["phase1", "phase2", "always-on", "maintenance"]
+    profiles: ["phase1", "phase2", "always-on", "maintenance", "streaming-v2"]
     command:
       - mongod
       - --replSet
@@ -32,7 +32,7 @@ services:
   mongo-init:
     image: mongo:7
     container_name: clickstream-mongo-init
-    profiles: ["phase1", "phase2", "always-on", "maintenance"]
+    profiles: ["phase1", "phase2", "always-on", "maintenance", "streaming-v2"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -56,7 +56,7 @@ services:
       context: ./services/ingestion-serving-api
       dockerfile: Dockerfile
     container_name: clickstream-api
-    profiles: ["phase1", "phase2", "always-on"]
+    profiles: ["phase1", "phase2", "always-on", "streaming-v2"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -67,8 +67,12 @@ services:
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PORT: "6379"
       APP_REDIS_ENABLED: ${APP_REDIS_ENABLED:-false}
+      APP_STREAMING_REDIS_HOST: streaming-redis
       APP_ABANDON_WORKER_ENABLED: ${APP_ABANDON_WORKER_ENABLED:-false}
-      JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx512m -XX:+UseG1GC}
+      JAVA_OPTS: ${JAVA_OPTS:--Xms128m -Xmx384m -XX:+UseG1GC}
+      APP_RATE_LIMIT_ENABLED: ${APP_RATE_LIMIT_ENABLED:-false}
+      APP_RATE_LIMIT_CAPACITY: ${APP_RATE_LIMIT_CAPACITY:-100}
+      APP_RATE_LIMIT_REFILL_PER_SECOND: ${APP_RATE_LIMIT_REFILL_PER_SECOND:-100}
       APP_SECURITY_API_KEY_ENABLED: ${APP_SECURITY_API_KEY_ENABLED:-false}
       APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-}
     ports:
@@ -88,7 +92,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: clickstream-redis
-    profiles: ["redis", "always-on"]
+    profiles: ["redis", "always-on", "streaming-v2"]
     command:
       - redis-server
       - --maxmemory
@@ -145,7 +149,7 @@ services:
       context: ./services/cdc-consumers
       dockerfile: Dockerfile
     container_name: clickstream-cdc-hot
-    profiles: ["always-on"]
+    profiles: ["always-on", "streaming-v2"]
     depends_on:
       mongodb:
         condition: service_healthy
@@ -203,6 +207,7 @@ services:
       SPARK_DRIVER_MEMORY: 1280m
       SPARK_SHUFFLE_PARTITIONS: 8
       LATE_EVENT_THRESHOLD_MS: 300000
+      BRONZE_MONGO_URI: ${BRONZE_MONGO_URI:-${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0}}
       INGEST_DATE: ${INGEST_DATE:-}
       TARGET_DATE: ${TARGET_DATE:-}
       AS_OF_TS: ${AS_OF_TS:-}
@@ -230,11 +235,128 @@ services:
       AS_OF_TS: ${AS_OF_TS:-}
     volumes:
       - ./data/lake:/data/lake:ro
+      - ${ML_ARTIFACT_DIR:-./data/ml}:/artifacts
     mem_limit: 1024m
     cpus: "2.0"
     restart: "no"
     networks:
       - clickstream-net
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.3.11
+    profiles: ["streaming-v2"]
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1152M
+      - --kafka-addr=internal://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda:9092
+      - --schema-registry-addr=internal://0.0.0.0:8081
+      # rpk v25.3 parses --set and its value as separate arguments.
+      - --set
+      - redpanda.write_caching_default=disabled
+      - --set
+      - redpanda.auto_create_topics_enabled=false
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    mem_limit: 1792m
+    cpus: "1.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=localhost:9092"]
+      interval: 3s
+      timeout: 4s
+      retries: 25
+
+  streaming-redis:
+    image: redis:7.4-alpine
+    profiles: ["streaming-v2"]
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "noeviction",
+              "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - streaming_redis_data:/data
+    mem_limit: 512m
+    cpus: "0.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  streaming-bridge:
+    build: ./services/streaming-v2
+    image: polyglot-streaming-v2:local
+    profiles: ["streaming-v2"]
+    command: ["python", "bridge.py"]
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0&serverSelectionTimeoutMS=5000}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+    mem_limit: 256m
+    cpus: "0.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/streaming-bridge-ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  streaming-worker:
+    image: polyglot-streaming-v2:local
+    pull_policy: never
+    profiles: ["streaming-v2"]
+    depends_on:
+      streaming-bridge:
+        condition: service_healthy
+      streaming-redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: streaming-redis
+    mem_limit: 256m
+    cpus: "0.5"
+    restart: unless-stopped
+    networks: [clickstream-net]
+
+  ml-inference:
+    build:
+      context: ./services/ml-inference
+      target: runtime
+    image: polyglot-ml-inference:latest
+    profiles: ["ml"]
+    environment:
+      API_BASE_URL: http://ingestion-serving-api:8080
+      APP_SECURITY_API_KEY: ${APP_SECURITY_API_KEY:-}
+      SEARCH_REDIS_URL: ${SEARCH_REDIS_URL:-redis://redis:6379/0}
+    volumes:
+      - ${ML_MODEL_DIR:-./data/ml/model}:/models:ro
+    mem_limit: 256m
+    cpus: "1.0"
+    networks:
+      - clickstream-net
+
+  ml-training:
+    build:
+      context: ./services/ml-inference
+      target: training
+    image: polyglot-ml-training:latest
+    profiles: ["ml"]
+    entrypoint: ["python", "-m", "ml_inference.train"]
+    command: ["--help"]
+    volumes:
+      - ${ML_ARTIFACT_DIR:-./data/ml}:/artifacts
+    mem_limit: 512m
+    cpus: "2.0"
+    network_mode: none
 
   simulator:
     build:
@@ -273,11 +395,65 @@ services:
     networks:
       - clickstream-net
 
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=24h
+      - --storage.tsdb.retention.size=160MB
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+    mem_limit: 112m
+    cpus: "0.4"
+    networks: [clickstream-net]
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: ["observability"]
+    environment:
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./infra/monitoring/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/dashboards:/etc/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    mem_limit: 192m
+    cpus: "0.4"
+    networks: [clickstream-net]
+
+  clickstream-metrics:
+    build:
+      context: ./services/cdc-consumers
+    image: polyglot-cdc-consumers:latest
+    profiles: ["observability"]
+    entrypoint: ["python", "-m", "cdc.metrics"]
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017/clickstream_db?replicaSet=rs0}
+      MONGO_DB: ${MONGO_DB:-clickstream_db}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-}
+    volumes:
+      - ./data/lake:/data/lake:ro
+    mem_limit: 80m
+    cpus: "0.2"
+    networks: [clickstream-net]
+
 networks:
   clickstream-net:
     driver: bridge
 
 volumes:
+  redpanda_data:
+  streaming_redis_data:
   mongo_data:
   mongo_config:
   redis_data:
+  prometheus_data:

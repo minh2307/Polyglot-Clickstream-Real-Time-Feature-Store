@@ -63,7 +63,12 @@ mongosh --host "${MONGO_HOST}" --port "${MONGO_PORT}" --quiet --eval "
     try {
       const hello = db.hello();
       const st = rs.status();
-      if (hello.isWritablePrimary === true && st.myState === 1) {
+      const oplog = db.getSiblingDB('local').getCollectionInfos({ name: 'oplog.rs' });
+      const majority = db.getSiblingDB('admin').runCommand({
+        find: 'system.version', filter: {}, limit: 1, maxTimeMS: 2000,
+        readConcern: { level: 'majority' }
+      });
+      if (hello.isWritablePrimary === true && st.myState === 1 && oplog.length === 1 && majority.ok === 1) {
         ready = true;
         break;
       }
@@ -74,10 +79,10 @@ mongosh --host "${MONGO_HOST}" --port "${MONGO_PORT}" --quiet --eval "
   }
 
   if (!ready) {
-    print('[mongo-init] ERROR: Timed out waiting for rs0 to become PRIMARY.');
+    print('[mongo-init] ERROR: Timed out waiting for rs0 PRIMARY, oplog, and majority reads.');
     quit(1);
   }
-  print('[mongo-init] Replica set ' + rsId + ' confirmed PRIMARY.');
+  print('[mongo-init] Replica set ' + rsId + ' confirmed PRIMARY with majority reads.');
 "
 
 echo "[mongo-init] Running idempotent initialization script on database '${MONGO_DB}'..."

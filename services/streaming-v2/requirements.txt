@@ -1,0 +1,4 @@
+confluent-kafka==2.12.2
+fastavro==1.12.1
+pymongo>=4.10.1,<5
+redis>=5.2,<6

@@ -70,20 +70,7 @@ def _read_silver(
     return spark.read.option("basePath", str(silver_dir)).parquet(*part_paths)
 
 
-def build_conversion_funnel_daily(
-    spark: SparkSession,
-    config: EtlConfig,
-    target_date_str: Optional[str] = None,
-) -> tuple[int, list[str]]:
-    """Computes (session_id, cart_cycle) funnel mart with 24h cross-day attribution and checkout priority."""
-    target_day = date.fromisoformat(target_date_str) if target_date_str else None
-    min_read = (target_day - timedelta(days=1)) if target_day else None
-    max_read = (target_day + timedelta(days=1)) if target_day else None
-
-    silver_df = _read_silver(spark, config.silver_dir, min_date=min_read, max_date=max_read)
-    if silver_df is None:
-        return 0, []
-
+def conversion_funnel(silver_df: DataFrame, *, deterministic: bool = False) -> DataFrame:
     step_prio = (
         F.when(F.col("event_type").isin("product_view", "search_query", "filter_applied"), F.lit(1))
         .when(F.col("event_type") == "add_to_cart", F.lit(2))
@@ -116,10 +103,16 @@ def build_conversion_funnel_daily(
         )
     )
 
-    grouped = (
+    pick = F.first
+    if deterministic:
+        def pick(column, ignorenulls=True):
+            sort_key = F.struct("event_timestamp", "_step_prio", "event_id")
+            return F.min_by(column, F.when(F.col(column).isNotNull(), sort_key))
+
+    return (
         with_cycles.groupBy("session_id", F.col("effective_cart_cycle").alias("cart_cycle"))
         .agg(
-            F.first("user_id", ignorenulls=True).alias("user_id"),
+            pick("user_id", ignorenulls=True).alias("user_id"),
             F.min("event_timestamp").alias("funnel_first_event_ts"),
             F.min(F.when(F.col("event_type") == "product_view", F.col("event_timestamp"))).alias("first_view_ts"),
             F.min(F.when(F.col("event_type") == "add_to_cart", F.col("event_timestamp"))).alias("first_add_to_cart_ts"),
@@ -141,8 +134,8 @@ def build_conversion_funnel_daily(
             F.max(F.when(F.col("event_type") == "cart_abandon", F.col("cart_value")))
             .cast(DecimalType(18, 2))
             .alias("_raw_abandoned_value"),
-            F.first("device_type", ignorenulls=True).alias("device_type"),
-            F.first("utm_source", ignorenulls=True).alias("utm_source"),
+            pick("device_type", ignorenulls=True).alias("device_type"),
+            pick("utm_source", ignorenulls=True).alias("utm_source"),
             F.count("*").alias("event_count"),
         )
         .withColumn("reached_view", F.col("first_view_ts").isNotNull())
@@ -190,6 +183,23 @@ def build_conversion_funnel_daily(
         .withColumn("event_date", F.to_date(F.col("funnel_first_event_ts")))
     )
 
+
+def build_conversion_funnel_daily(
+    spark: SparkSession,
+    config: EtlConfig,
+    target_date_str: Optional[str] = None,
+) -> tuple[int, list[str]]:
+    """Computes (session_id, cart_cycle) funnel mart with 24h cross-day attribution and checkout priority."""
+    target_day = date.fromisoformat(target_date_str) if target_date_str else None
+    min_read = (target_day - timedelta(days=1)) if target_day else None
+    max_read = (target_day + timedelta(days=1)) if target_day else None
+
+    silver_df = _read_silver(spark, config.silver_dir, min_date=min_read, max_date=max_read)
+    if silver_df is None:
+        return 0, []
+
+    grouped = conversion_funnel(silver_df)
+
     if target_day:
         grouped = grouped.filter(F.col("event_date") == F.lit(target_day))
 
@@ -203,22 +213,11 @@ def build_conversion_funnel_daily(
     return row_count, dates
 
 
-def _write_offline_features(
-    spark: SparkSession,
-    config: EtlConfig,
-    as_of_dt: datetime,
-) -> tuple[int, int]:
-    """Computes offline_user_features and offline_product_features for an exact UTC as_of timestamp."""
+def offline_features(silver_df: DataFrame, as_of_dt: datetime) -> tuple[DataFrame, DataFrame]:
     as_of_ms = int(as_of_dt.timestamp() * 1000)
     cutoff_1h_ms = as_of_ms - 3_600_000
     cutoff_24h_ms = as_of_ms - 86_400_000
     as_of_date_val = as_of_dt.date()
-    min_part_date = (as_of_dt - timedelta(days=1)).date()
-
-    silver_df = _read_silver(spark, config.silver_dir, min_date=min_part_date, max_date=as_of_date_val)
-    if silver_df is None:
-        return 0, 0
-
     windowed_df = silver_df.withColumn(
         "event_ts_ms",
         (F.unix_micros(F.col("event_timestamp")) / F.lit(1000)).cast(LongType()),
@@ -255,12 +254,6 @@ def _write_offline_features(
         .withColumn("as_of_ts", as_of_ts_lit)
         .withColumn("as_of_date", as_of_date_lit)
     )
-    user_count = user_df.count()
-    if user_count > 0:
-        user_df.coalesce(1).write.mode("overwrite").partitionBy("as_of_date").parquet(
-            str(config.gold_dir / "offline_user_features")
-        )
-
     direct_prod = windowed_df.filter(
         F.col("event_type").isin("product_view", "add_to_cart") & F.col("product_id").isNotNull()
     ).select(
@@ -340,6 +333,29 @@ def _write_offline_features(
         .withColumn("as_of_ts", as_of_ts_lit)
         .withColumn("as_of_date", as_of_date_lit)
     )
+    return user_df, prod_df
+
+
+def _write_offline_features(
+    spark: SparkSession,
+    config: EtlConfig,
+    as_of_dt: datetime,
+) -> tuple[int, int]:
+    """Computes offline_user_features and offline_product_features for an exact UTC as_of timestamp."""
+    as_of_date_val = as_of_dt.date()
+    min_part_date = (as_of_dt - timedelta(days=1)).date()
+
+    silver_df = _read_silver(spark, config.silver_dir, min_date=min_part_date, max_date=as_of_date_val)
+    if silver_df is None:
+        return 0, 0
+
+    user_df, prod_df = offline_features(silver_df, as_of_dt)
+    user_count = user_df.count()
+    if user_count > 0:
+        user_df.coalesce(1).write.mode("overwrite").partitionBy("as_of_date").parquet(
+            str(config.gold_dir / "offline_user_features")
+        )
+
     prod_count = prod_df.count()
     if prod_count > 0:
         prod_df.coalesce(1).write.mode("overwrite").partitionBy("as_of_date").parquet(

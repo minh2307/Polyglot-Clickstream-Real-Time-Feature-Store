@@ -10,7 +10,9 @@ import com.clickstream.api.model.EventDocument;
 import com.clickstream.api.service.CartAbandonWorker;
 import com.mongodb.MongoTimeoutException;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.bson.Document;
@@ -96,6 +98,33 @@ class Phase3RedisServingIntegrationTest {
     }
 
     @Test
+    void readsFinalizedExactWindowFromRealRedisWithoutChangingV1() {
+        long cutoff = 1770000000000L;
+        String exactPrefix = PREFIX + "streaming:v2:";
+        String route = "/api/v1/trending/products";
+        ResponseEntity<ApiErrorResponse> unavailable = restTemplate.getForEntity(
+                route + "?precision=exact", ApiErrorResponse.class);
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, unavailable.getStatusCode());
+        redisTemplate.opsForValue().set(exactPrefix + "ready", cutoff + ":0", Duration.ofSeconds(15));
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"lower\",[\"alpha\"],5]", cutoff - 3_600_000L);
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"pre\",[\"excluded\"],5]", cutoff - 3_600_001L);
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"upper\",[\"beta\"],5]", cutoff);
+        redisTemplate.opsForZSet().add(exactPrefix + "events", "[\"post\",[\"excluded\"],5]", cutoff + 1);
+        ResponseEntity<TrendingProductsResponse> exact = restTemplate.getForEntity(
+                route + "?precision=exact", TrendingProductsResponse.class);
+        assertEquals(HttpStatus.OK, exact.getStatusCode());
+        assertNotNull(exact.getBody());
+        assertEquals("event_time_exact_3600s", exact.getBody().granularity());
+        assertEquals(Instant.ofEpochMilli(cutoff), exact.getBody().asOf());
+        assertEquals(List.of("alpha", "beta"), exact.getBody().items().stream().map(item -> item.productId()).toList());
+        ResponseEntity<TrendingProductsResponse> approximate = restTemplate.getForEntity(
+                route, TrendingProductsResponse.class);
+        assertNotNull(approximate.getBody());
+        assertEquals("5m_bucket_13_approx", approximate.getBody().granularity());
+        assertTrue(approximate.getBody().items().isEmpty());
+    }
+
+    @Test
     void servesAllFiveOnlineFeatureEndpointsIncluding13BucketTrending() {
         long nowSec = Instant.now().getEpochSecond();
         long nowMs = nowSec * 1000L;
@@ -146,6 +175,16 @@ class Phase3RedisServingIntegrationTest {
         assertEquals(HttpStatus.OK, recent.getStatusCode());
         assertEquals(2, recent.getBody().productIds().size());
 
+        // Explicit as_of includes the exact lower boundary and leaves older data available.
+        String viewsKey = PREFIX + "feature:user:u_p3:views";
+        redisTemplate.opsForZSet().add(viewsKey, "evt_boundary", (double) (nowMs - 3_600_000L));
+        var atBoundary = restTemplate.getForEntity("/api/v1/features/users/u_p3?as_of=" + Instant.ofEpochMilli(nowMs),
+                UserFeaturesResponse.class);
+        assertEquals(HttpStatus.OK, atBoundary.getStatusCode());
+        assertEquals(3L, atBoundary.getBody().features().totalViews1h());
+        assertNotNull(redisTemplate.opsForZSet().score(viewsKey, "evt_old"));
+        redisTemplate.opsForZSet().remove(viewsKey, "evt_boundary");
+
         // 3. User features (expired evt_old pruned -> total_views_1h == 2)
         ResponseEntity<UserFeaturesResponse> uFeat = restTemplate.getForEntity(
                 "/api/v1/features/users/u_p3", UserFeaturesResponse.class);
@@ -153,6 +192,7 @@ class Phase3RedisServingIntegrationTest {
         assertEquals(2L, uFeat.getBody().features().totalViews1h());
         assertEquals(1L, uFeat.getBody().features().searchCount1h());
         assertEquals(1L, uFeat.getBody().features().cartAddCount24h());
+        assertNull(redisTemplate.opsForZSet().score(viewsKey, "evt_old"));
 
         // 4. Product features (1/2 = 0.5)
         ResponseEntity<ProductFeaturesResponse> pFeat = restTemplate.getForEntity(

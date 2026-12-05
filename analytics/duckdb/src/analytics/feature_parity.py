@@ -1,12 +1,12 @@
 """Online (Redis Serving API) vs Offline (DuckDB Silver Parquet) Feature Parity Verifier."""
 
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Optional
 
 import duckdb
 import requests
 
+from .iceberg import LakeSource
 from .olap_queries import (
     query_exact_product_features,
     query_exact_user_features,
@@ -25,7 +25,7 @@ def _headers(api_key: Optional[str]) -> dict[str, str]:
 
 def verify_feature_parity(
     conn: duckdb.DuckDBPyConnection,
-    silver_events_dir: Path,
+    silver_events_dir: LakeSource,
     api_base_url: str,
     user_ids: list[str],
     product_ids: list[str],

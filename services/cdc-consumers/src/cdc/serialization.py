@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 from typing import Any
 from bson import Decimal128, ObjectId, Timestamp
+from .tracing import event_trace
 
 
 def to_utc_iso(dt: datetime) -> str:
@@ -41,6 +42,7 @@ def serialize_bronze_record(
 ) -> str:
     """Serializes one event document plus CDC metadata into a single JSONL line."""
     record = bson_to_json_safe(full_document)
+    record["trace_id"] = event_trace(full_document)
     record["_cdc_meta"] = {
         "cluster_time": bson_to_json_safe(cluster_time),
         "batch_seq": batch_seq,

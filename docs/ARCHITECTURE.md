@@ -1,5 +1,13 @@
 # System Architecture
 
+## V2 capabilities and acceptance
+
+The [current architecture overview](../README.md#architecture) includes Java 21 virtual threads, unordered bulk ingestion, Redis Lua rate limiting, Iceberg Silver/Gold with versioned contracts and quarantine replay, DuckDB ASOF PIT datasets, offline LightGBM→ONNX and internal FastAPI scoring/search, optional Prometheus/Grafana and trace propagation, and optional Redpanda/Registry with a separate exact Redis projection. MongoDB remains the source of truth. API reads do not run batch engines.
+
+Iceberg is an explicit storage choice; Parquet remains the default compatibility path. Spark 3.5.3 uses the pinned Iceberg 1.10.0 runtime; DuckDB is pinned to 1.4.3 with packaged Iceberg/Avro/httpfs extensions. Run these jobs sequentially. The streaming lease and finalized cutoff gate exact queries; the default route stays `5m_bucket_13_approx`.
+
+Functional implementation does not certify every performance gate: see the [v2.0.0 audit](RELEASE-V2.0.0.md). The diagram below describes the original Parquet path; Iceberg and optional branches are shown in the linked overview.
+
 ## 1. Architectural Rationale (Polyglot by Design)
 
 Each engine owns a strictly scoped workload rather than forcing one store to serve conflicting OLTP, real-time serving, batch transformation, and OLAP patterns:
@@ -38,7 +46,7 @@ Clients / Simulator
         │ Batch (profile)      │ OLAP + Parity (profile)
         ▼                      ▼
 ┌────────────────┐   ┌──────────────────┐
-│ PySpark 3.5.3  │   │ DuckDB 1.1.3     │
+│ PySpark 3.5.3  │   │ DuckDB 1.4.3     │
 │ `spark-etl`    │   │ `duckdb-analytics│
 │ (local[4])     │   │ (768MB limit)    │
 └────────────────┘   └──────────────────┘
@@ -50,7 +58,7 @@ To coexist safely on a 15 GiB RAM developer workstation alongside Ubuntu desktop
 
 | Profile | Service | Container Name | Memory Limit | CPU Limit | Execution Model |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| `always-on` | `mongodb` | `clickstream-mongodb` | `1024m` | `1.5` | Always-On daemon (`rs0`, `--oplogSize 256`) |
+| `always-on` | `mongodb` | `clickstream-mongodb` | `1024m` | `2.0` | Always-On daemon (`rs0`, `--oplogSize 256`) |
 | `always-on` | `redis` | `clickstream-redis` | `384m` (`256mb` maxmemory) | `1.0` | Always-On daemon (`noeviction`, AOF `everysec`) |
 | `always-on` | `ingestion-serving-api` | `clickstream-api` | `768m` | `2.0` | Always-On API + `CartAbandonWorker` |
 | `always-on` | `cdc-cold-consumer` | `clickstream-cdc-cold` | `256m` | `1.0` | Always-On Change Stream consumer |
@@ -61,7 +69,7 @@ To coexist safely on a 15 GiB RAM developer workstation alongside Ubuntu desktop
 | `tools` | `simulator` | `clickstream-simulator` | `256m` | `1.0` | On-demand synthetic traffic generator |
 | `benchmark` | `k6` | `clickstream-k6` | `256m` | `1.0` | On-demand load/latency benchmark runner |
 
-Host-bound ports listen exclusively on `127.0.0.1` (`${MONGO_HOST_PORT:-27017}`, `${REDIS_HOST_PORT:-6379}`, `${API_HOST_PORT:-8081}` to avoid conflicting with existing port `8080` workloads).
+Host-bound ports listen exclusively on `127.0.0.1` (`${MONGO_HOST_PORT:-27017}`, `${REDIS_HOST_PORT:-6379}`, `${API_HOST_PORT:-8080}` override to a free port if `8080` is occupied).
 
 ## 3. Reliability & Safety Invariants
 

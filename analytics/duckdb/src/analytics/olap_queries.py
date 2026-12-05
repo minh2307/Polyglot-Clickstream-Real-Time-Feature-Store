@@ -2,21 +2,31 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from pathlib import Path
 from typing import Any
 
 import duckdb
+
+from .iceberg import IcebergSnapshot, LakeSource
 
 ONE_HOUR_MS = 3_600_000
 TWENTY_FOUR_HOURS_MS = 86_400_000
 
 
-def _parquet_glob(base_dir: Path) -> str | None:
+def _data_path(base_dir: LakeSource) -> str | None:
+    if isinstance(base_dir, IcebergSnapshot):
+        return str(base_dir.metadata)
     if not base_dir.exists():
         return None
     if not any(base_dir.rglob("*.parquet")):
         return None
     return str(base_dir / "*" / "*.parquet")
+
+
+def _query(conn, source, sql, params):
+    if isinstance(source, IcebergSnapshot):
+        sql = sql.replace("read_parquet(?, hive_partitioning=true)",
+                          f"iceberg_scan(?, snapshot_from_id = {int(source.snapshot_id)})")
+    return conn.execute(sql, params)
 
 
 def _to_epoch_ms(dt: datetime) -> int:
@@ -26,12 +36,12 @@ def _to_epoch_ms(dt: datetime) -> int:
 
 def query_top_trending_products(
     conn: duckdb.DuckDBPyConnection,
-    silver_events_dir: Path,
+    silver_events_dir: LakeSource,
     as_of_dt: datetime,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
     """Computes exact 1h weighted trending product leaderboard over Silver Parquet."""
-    glob_path = _parquet_glob(silver_events_dir)
+    glob_path = _data_path(silver_events_dir)
     if glob_path is None:
         return []
     as_of_ms = _to_epoch_ms(as_of_dt)
@@ -86,7 +96,7 @@ def query_top_trending_products(
     ORDER BY exact_score DESC, product_id ASC
     LIMIT ?
     """
-    rows = conn.execute(sql, [glob_path, min_ms, as_of_ms, glob_path, min_ms, as_of_ms, limit]).fetchall()
+    rows = _query(conn, silver_events_dir, sql, [glob_path, min_ms, as_of_ms, glob_path, min_ms, as_of_ms, limit]).fetchall()
     return [
         {"rank": idx + 1, "product_id": r[0], "score": float(r[1])}
         for idx, r in enumerate(rows)
@@ -95,10 +105,10 @@ def query_top_trending_products(
 
 def query_conversion_funnel_summary(
     conn: duckdb.DuckDBPyConnection,
-    gold_funnel_dir: Path,
+    gold_funnel_dir: LakeSource,
 ) -> list[dict[str, Any]]:
     """Aggregates daily conversion funnel metrics and exact DECIMAL(18,2) revenue from Gold Parquet."""
-    glob_path = _parquet_glob(gold_funnel_dir)
+    glob_path = _data_path(gold_funnel_dir)
     if glob_path is None:
         return []
 
@@ -117,7 +127,7 @@ def query_conversion_funnel_summary(
     GROUP BY event_date
     ORDER BY event_date ASC
     """
-    rows = conn.execute(sql, [glob_path]).fetchall()
+    rows = _query(conn, gold_funnel_dir, sql, [glob_path]).fetchall()
     results: list[dict[str, Any]] = []
     for r in rows:
         total_cycles = int(r[1])
@@ -144,11 +154,11 @@ def query_conversion_funnel_summary(
 
 def query_search_no_result_rate(
     conn: duckdb.DuckDBPyConnection,
-    silver_events_dir: Path,
+    silver_events_dir: LakeSource,
     limit: int = 20,
 ) -> dict[str, Any]:
     """Calculates overall and per-keyword zero-result search rates over Silver Parquet."""
-    glob_path = _parquet_glob(silver_events_dir)
+    glob_path = _data_path(silver_events_dir)
     if glob_path is None:
         return {"total_searches": 0, "zero_result_searches": 0, "no_result_rate": 0.0, "top_zero_result_keywords": []}
 
@@ -159,7 +169,7 @@ def query_search_no_result_rate(
     FROM read_parquet(?, hive_partitioning=true)
     WHERE event_type = 'search_query'
     """
-    total, zero = conn.execute(overall_sql, [glob_path]).fetchone()
+    total, zero = _query(conn, silver_events_dir, overall_sql, [glob_path]).fetchone()
     total_int = int(total or 0)
     zero_int = int(zero or 0)
 
@@ -175,7 +185,7 @@ def query_search_no_result_rate(
     ORDER BY zero_results DESC, searches DESC, keyword ASC
     LIMIT ?
     """
-    top_rows = conn.execute(top_sql, [glob_path, limit]).fetchall()
+    top_rows = _query(conn, silver_events_dir, top_sql, [glob_path, limit]).fetchall()
     return {
         "total_searches": total_int,
         "zero_result_searches": zero_int,
@@ -194,11 +204,11 @@ def query_search_no_result_rate(
 
 def query_user_behavior_summary(
     conn: duckdb.DuckDBPyConnection,
-    silver_events_dir: Path,
+    silver_events_dir: LakeSource,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
     """Summarizes per-user engagement metrics and exact DECIMAL(18,2) spend from Silver Parquet."""
-    glob_path = _parquet_glob(silver_events_dir)
+    glob_path = _data_path(silver_events_dir)
     if glob_path is None:
         return []
 
@@ -216,7 +226,7 @@ def query_user_behavior_summary(
     ORDER BY total_spend DESC, total_events DESC, user_id ASC
     LIMIT ?
     """
-    rows = conn.execute(sql, [glob_path, limit]).fetchall()
+    rows = _query(conn, silver_events_dir, sql, [glob_path, limit]).fetchall()
     return [
         {
             "user_id": r[0],
@@ -233,12 +243,12 @@ def query_user_behavior_summary(
 
 def query_exact_user_features(
     conn: duckdb.DuckDBPyConnection,
-    silver_events_dir: Path,
+    silver_events_dir: LakeSource,
     user_id: str,
     as_of_dt: datetime,
 ) -> dict[str, Any]:
     """Computes exact rolling-window offline user features matching Redis Online Feature semantics."""
-    glob_path = _parquet_glob(silver_events_dir)
+    glob_path = _data_path(silver_events_dir)
     if glob_path is None:
         return {"user_id": user_id, "total_views_1h": 0, "search_count_1h": 0, "cart_add_count_24h": 0}
 
@@ -255,8 +265,8 @@ def query_exact_user_features(
     WHERE user_id = ?
       AND epoch_ms(event_timestamp) BETWEEN ? AND ?
     """
-    row = conn.execute(
-        sql,
+    row = _query(
+        conn, silver_events_dir, sql,
         [cutoff_1h, as_of_ms, cutoff_1h, as_of_ms, cutoff_24h, as_of_ms, glob_path, user_id, cutoff_24h, as_of_ms],
     ).fetchone()
     return {
@@ -269,12 +279,12 @@ def query_exact_user_features(
 
 def query_exact_product_features(
     conn: duckdb.DuckDBPyConnection,
-    silver_events_dir: Path,
+    silver_events_dir: LakeSource,
     product_id: str,
     as_of_dt: datetime,
 ) -> dict[str, Any]:
     """Computes exact rolling-window offline product features matching Redis Online Feature semantics."""
-    glob_path = _parquet_glob(silver_events_dir)
+    glob_path = _data_path(silver_events_dir)
     if glob_path is None:
         return {"product_id": product_id, "view_count_1h": 0, "cart_count_1h": 0, "view_to_cart_rate_1h": 0.0}
 
@@ -290,7 +300,7 @@ def query_exact_product_features(
       AND event_type IN ('product_view', 'add_to_cart')
       AND epoch_ms(event_timestamp) BETWEEN ? AND ?
     """
-    row = conn.execute(sql, [glob_path, product_id, cutoff_1h, as_of_ms]).fetchone()
+    row = _query(conn, silver_events_dir, sql, [glob_path, product_id, cutoff_1h, as_of_ms]).fetchone()
     views = int(row[0] or 0)
     carts = int(row[1] or 0)
     rate = (

@@ -109,6 +109,7 @@ public final class TestMongoSchemaSupport {
                             .append("session_id", new Document("bsonType", "string").append("minLength", 1).append("maxLength", 128))
                             .append("event_timestamp", new Document("bsonType", "date"))
                             .append("ingested_at", new Document("bsonType", "date"))
+                        .append("trace_id", new Document("bsonType", "string").append("pattern", "^[a-fA-F0-9]{32}$"))
                             .append("expires_at", new Document("bsonType", "date"))
                             .append("payload", new Document("bsonType", "object").append("properties", new Document()
                                     .append("price", new Document("bsonType", "decimal").append("minimum", Decimal128.parse("0")))
