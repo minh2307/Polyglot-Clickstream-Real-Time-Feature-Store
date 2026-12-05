@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -325,9 +326,16 @@ sys.exit(main(['--seed','42','--events','420','--dirty-rate','.04','--late-rate'
                        env={"PYTHONPATH": str(root / "tools/simulator/src")}, check=True)
         cmd = [str(root / "benchmarks/collect_baseline.sh"), "--release", "paired", "--suite", "core",
                "--fixture", str(fixture), "--out", str(self.directory), "--smoke"]
-        subprocess.run(cmd, check=True)
+        # A main/PR checkout has the release remote ref, but no local release branch.
+        repository = self.directory / "checkout.git"
+        subprocess.run(["git", "init", "--bare", "--quiet", str(repository)], check=True)
+        subprocess.run(["git", "--git-dir", str(repository), "fetch", "--quiet", "--no-tags", str(root),
+                        "HEAD:refs/remotes/origin/release/v2.0", "v1.0.0:refs/tags/v1.0.0"], check=True)
+        env = {**os.environ, "GIT_DIR": str(repository)}
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
         first = self.paths["v1"].read_bytes()
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, env=env, check=True)
         self.assertEqual(first, self.paths["v1"].read_bytes())
         with redirect_stderr(io.StringIO()):
             self.assertEqual(main(["--baseline", str(self.paths["v1"]), "--candidate", str(self.paths["v2"]),

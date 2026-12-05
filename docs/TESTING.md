@@ -2,6 +2,20 @@
 
 The full regression runner uses isolated Docker projects and real storage engines for integration tests; unit tests also use fixtures/mocks where appropriate. The current engines are MongoDB 7 (`rs0`), Redis 7, PySpark 3.5.3 and DuckDB 1.4.3. The inventory in section 1 is the historical 41-case V1 baseline, not the current total.
 
+CI runs the harness and configuration checks first, then runs three groups on separate runners:
+
+- `online`: Java/API, CDC, Phase 10 chaos and Phase 11 streaming verification.
+- `lake`: Spark, DuckDB and snapshot parity, in that order on the same isolated lake.
+- `ml`: simulator, inference image checks, training and search recovery.
+
+Each group builds only its required images. The final `Compose and regression suites` check requires
+all groups to succeed. A failing group does not cancel the others. Parallel execution depends on
+available GitHub runners and can use more billed runner minutes despite a shorter elapsed time.
+
+Run a group locally with `bash scripts/run_regression_suite.sh online` (or `lake` / `ml`), after building
+its images. With no argument, the script still runs every suite. Set `RUN_PHASE10_CHAOS=1` and
+`RUN_PHASE11_TESTS=1` to include the optional recovery checks, as CI does for the online group.
+
 ## 1. V1 Suite Inventory (41 Unit & Integration Tests)
 
 ### Java Ingestion & Serving API (`services/ingestion-serving-api`, 21 Tests)
