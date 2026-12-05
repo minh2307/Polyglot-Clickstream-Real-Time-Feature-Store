@@ -217,6 +217,13 @@ def source_snapshot(release, directory):
                    for file in sorted(directory.rglob("*")) if file.is_file()})
 
 
+def verify_paired_lake(directories):
+    inputs = [sha256(directory / "bronze-inputs.json") for directory in directories]
+    require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
+    reports = [json.loads((directory / "cutover.json").read_bytes()) for directory in directories]
+    require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
+
+
 def memory_bytes(display):
     value, unit = re.fullmatch(r"([0-9.]+)\s*([A-Za-z]+)", display.split("/")[0].strip()).groups()
     return round(Decimal(value) * TOKENS[unit])
@@ -934,7 +941,7 @@ def main(argv=None):
                                 return 2
                         print(f"Collecting {suites[release]['name']} run {index}/{args.runs} for {release} ({run_id})", flush=True)
                         disk("/", 900)
-                        evidence = rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}"
+                        evidence = rawdir / (f"{release}-{tier}-{index}" if tier else f"{release}-{index}")
                         evidence.mkdir()
                         collectors = Collection(temp / release, temp, evidence, paths[release], release, images,
                                                 False, args.phase, args.model_dir, tier)
@@ -954,11 +961,8 @@ def main(argv=None):
                             run["chaos"]["report"] = collectors.artifact(write(evidence / "chaos.json", report))
                         suites[release]["runs"].append(run)
                     if args.phase >= 8 and len(releases) == 2:
-                        inputs = [sha256(rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}" / "bronze-inputs.json") for release in releases]
-                        require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
-                        reports = [json.loads((rawdir / f"{release}-{tier}-{index}" if tier else f"{release}-{index}" / "cutover.json").read_bytes())
-                                   for release in releases]
-                        require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
+                        verify_paired_lake([rawdir / (f"{release}-{tier}-{index}" if tier else f"{release}-{index}")
+                                            for release in releases])
             for release in releases:
                 validate(results[release], "Baseline", "root", directory, True)
             for release in releases:

@@ -12,11 +12,28 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collect_core import canonical_bronze, lake_replay_fixture, memory_bytes, memory_metrics, mock_record
+from collect_core import canonical_bronze, lake_replay_fixture, memory_bytes, memory_metrics, mock_record, verify_paired_lake
 from compare_releases import ROLES, ROUTES, main, sha256
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_paired_lake_checks_both_files_in_core_and_streaming_directories(self):
+        with TemporaryDirectory() as temporary:
+            for names in (("v1-1", "v2-1"), ("v1-50-1", "v2-50-1")):
+                directories = [Path(temporary) / name for name in names]
+                for directory in directories:
+                    directory.mkdir()
+                    (directory / "bronze-inputs.json").write_text("[]")
+                    (directory / "cutover.json").write_text('{}')
+                verify_paired_lake(directories)
+                (directories[1] / "bronze-inputs.json").write_text('[1]')
+                with self.assertRaisesRegex(ValueError, "Bronze input bytes differ"):
+                    verify_paired_lake(directories)
+                (directories[1] / "bronze-inputs.json").write_text('[]')
+                (directories[1] / "cutover.json").write_text('{"revenue":1}')
+                with self.assertRaisesRegex(ValueError, "cutover differs"):
+                    verify_paired_lake(directories)
+
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

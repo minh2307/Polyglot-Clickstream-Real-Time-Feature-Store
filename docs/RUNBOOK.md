@@ -70,3 +70,20 @@ docker compose --profile analytics run --rm duckdb-analytics \
   --mode all --users user_01 --products prod_01 --as-of "2026-12-01T14:00:00Z"
 ```
 Exit code `0` confirms `exact_discrepancy_count == 0`; exit code `2` indicates online/offline parity drift.
+
+
+## 7. V2 storage and optional services
+
+The earlier Parquet commands remain the compatibility path. Use explicit Iceberg storage for V2 generation-based reads and writes:
+
+```bash
+docker compose --profile batch run --rm spark-etl --storage iceberg --step all
+docker compose --profile analytics run --rm duckdb-analytics --storage iceberg --mode summary
+# Lake quarantine replay: preview by default, separate from CDC dead-letter replay in section 2.
+docker compose --profile batch run --rm spark-etl dlq-replay --contract-version 1.0 --limit 20
+docker compose --profile batch run --rm spark-etl dlq-replay --contract-version 1.0 --limit 20 --execute
+```
+
+Only run execute after reviewing repairs. Keep the Bronze source immutable and preserve generation/snapshots and replay provenance. Run one Spark writer and keep DuckDB jobs sequential on constrained hosts. PIT/model commands, optional monitoring and streaming startup, and the isolated chaos preflight/execute pair are in the [root quickstart](../README.md#safe-quickstart).
+
+For total Redis loss, hold feature readiness closed until rebuild and CDC catch-up match the same durable ingest cutoff; `benchmarks/chaos.py` demonstrates this sequence exclusively on a disposable test stack. Do not run its faults against the operational volumes. An exact streaming 503 means the readiness lease or requested finalized cutoff is unavailable; check bridge, Kafka/Registry, worker and streaming Redis before reopening reads.

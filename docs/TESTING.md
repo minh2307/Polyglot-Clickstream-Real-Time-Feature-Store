@@ -1,6 +1,6 @@
 # Testing & Benchmark Guide
 
-All tests run inside isolated Docker containers against real MongoDB 7 (`rs0`), Redis 7 (`noeviction`), PySpark 3.5.3 and DuckDB engines without mocking storage engines.
+The full regression runner uses isolated Docker projects and real storage engines for integration tests; unit tests also use fixtures/mocks where appropriate. The current engines are MongoDB 7 (`rs0`), Redis 7, PySpark 3.5.3 and DuckDB 1.4.3. The inventory in section 1 is the historical 41-case V1 baseline, not the current total.
 
 ## 1. V1 Suite Inventory (41 Unit & Integration Tests)
 
@@ -186,4 +186,31 @@ reconciliation.
 
 Use `--phase 10` for a full paired collection and comparison. CI runs the isolated chaos fixture
 after the unit and integration suites. Phase 11 collection reports `DEFERRED` below the 20 GB
-local disk requirement.
+local disk requirement (including exactly 20 GB); it also checks ≥8 GiB available RAM.
+
+
+## 6. V2.0.0 release validation
+
+[CI run #14](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47379233467) at `a0c45331abdada4268b8d12cdaaf23fcc6d92ba7` passed 151 test cases, isolated Phase 10 chaos and Phase 11 integration smoke. The [release audit](RELEASE-V2.0.0.md) records counts and benchmark acceptance separately. A smoke test is not the 50/100 VU performance gate.
+
+For fast checks without image pulls or container startup:
+
+```bash
+python3 -m unittest discover -s benchmarks/tests -v
+python3 -m unittest discover -s services/streaming-v2/tests -v
+bash -n scripts/verify_streaming_v2.sh scripts/run_regression_suite.sh infra/mongo/init-rs.sh
+docker compose --env-file /dev/null --profile '*' config --quiet
+python3 benchmarks/compare_releases.py --phase 7 --artifact-check strict \
+  --baseline benchmarks/baselines/v1.json --candidate benchmarks/baselines/v2.json \
+  --out /tmp/release-phase7.md
+```
+
+Streaming unit tests require its Python requirements; Redis tests skip without `STREAM_TEST_REDIS_URL` pointing to an isolated Redis with AOF. Strict comparison requires the ignored raw evidence archive locally; `--artifact-check skip` only checks schema/metadata/numbers and cannot verify raw SHA bytes. The committed pair now contains final Phase 10 measurements; strict comparison returns FAIL for Phase 8 performance and CDC lag, not missing evidence.
+
+Phase 11 script markers identify each step. The failing command/test traceback appears before bounded logs (80 lines per service: Redpanda, streaming Redis, bridge, worker) and project teardown. `mongo-init` runs inside the isolated project, confirms PRIMARY/oplog/majority reads, then dependencies are probed over container DNS. The host smoke test uses the mapped loopback API port; Kafka and Registry are not exposed to the host.
+
+
+Local retest on 2026-12-05 after disk expansion: **151/151 cases PASS, no skip**, including scratch Redis AOF projection tests and isolated Phase 10 chaos (MTTR 6.01 s, zero integrity errors). Local broker smoke remains DEFERRED due to available RAM below 8 GiB; disk is now 42G free. See the [local retest record](RELEASE-V2.0.0.md#chaos-results) for commands, evidence paths and checksums.
+
+
+Final paired collection on 2026-12-05 completed under `benchmarks/raw/37047f54b7/` (three alternating pairs, 6,000 rows). All 48 artifact references match SHA-256. Comparator exits: Phase 7 = 0, phases 8/9/10 = 1, Phase 11 = 2 / DEFERRED for RAM. New collector path regression brings the harness to 31 passing tests; original runtime remains covered by the prior 151/151 regression. [Current benchmark acceptance](RELEASE-V2.0.0.md#final-gate-results) details the quantitative failures.
