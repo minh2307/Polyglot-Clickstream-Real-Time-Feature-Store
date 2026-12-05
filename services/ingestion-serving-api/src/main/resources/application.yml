@@ -47,6 +47,10 @@ app:
     poll-interval-ms: 15000
     lease-duration-ms: 60000
     batch-size: 100
+  streaming:
+    exact-enabled: ${APP_STREAMING_EXACT_ENABLED:false}
+    redis-host: ${APP_STREAMING_REDIS_HOST:}
+    redis-port: ${APP_STREAMING_REDIS_PORT:6379}
 
 management:
   metrics:

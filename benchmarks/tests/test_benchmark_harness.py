@@ -13,11 +13,81 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collect_core import canonical_bronze, lake_replay_fixture, memory_bytes, memory_metrics, mock_record, verify_paired_lake
+from collect_core import bronze_index, canonical_bronze, lake_replay_fixture, memory_bytes, memory_metrics, mock_record, verify_paired_lake, write_warm_batch
 from compare_releases import ROLES, ROUTES, main, sha256
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_increment_counts_subtract_warm_rows_in_the_engine_reporting_scope(self):
+        from collect_core import incremental_silver_count
+        warm = [{'event_timestamp': '2026-12-01T12:00:00Z'},
+                {'event_timestamp': '2026-12-05T00:30:00+01:00'},
+                {'event_timestamp': '2026-12-05T12:00:00Z'}]
+        initial = {'valid_rows_deduped': 3}
+        incremental = {'valid_rows_deduped': 6, 'written_event_dates': ['2026-12-04']}
+        self.assertEqual(incremental_silver_count(incremental, initial, warm, iceberg=False), 5)
+        self.assertEqual(incremental_silver_count({**incremental, 'valid_rows_deduped': 8}, initial,
+                                                  warm, iceberg=True), 5)
+
+    def test_lake_history_is_deterministic_distinct_and_outside_current_windows(self):
+        from collect_core import lake_history_batches
+        from datetime import datetime
+        warm = [{'event_id': 'evt_history_source_01', 'session_id': 'session', 'user_id': 'user',
+                 'event_timestamp': '2026-12-05T00:00:01Z', 'payload': {'order_id': 'order'}}]
+        warm.append(dict(warm[0], event_id='evt_history_source_02', session_id='session_two',
+                         payload={'order_id': 'order_two'}))
+        anchor = '2026-12-05T00:01:00Z'
+        history = lake_history_batches(warm, anchor)
+        self.assertEqual(history, lake_history_batches(warm, anchor))
+        self.assertEqual(len(history), 4)
+        ids, sessions, orders = set(), set(), set()
+        for batch in history:
+            row = batch['events'][0]
+            self.assertGreater((datetime.fromisoformat(anchor)-datetime.fromisoformat(batch['as_of'])).total_seconds(), 86400)
+            ids.add(row['event_id']); sessions.add(row['session_id']); orders.add(row['payload']['order_id'])
+            self.assertEqual(row['ingested_at'], batch['as_of'])
+        self.assertEqual((len(ids), len(sessions), len(orders)), (4, 4, 4))
+        self.assertNotIn(warm[0]['event_id'], ids)
+        self.assertNotIn('ingested_at', warm[0])
+        self.assertEqual(history, lake_history_batches(list(reversed(warm)), anchor))
+
+    def test_lake_history_plan_hashes_full_core_days_without_inlining_them_for_k6(self):
+        from collect_core import digest, fixture, lake_history_batches
+        root = Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root / 'tools/simulator/src'))
+        from simulator.cli import main as generate
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.assertEqual(generate(['--events', '2000', '--seed', '4207', '--users', '10',
+                                      '--dirty-rate', '.04', '--late-rate', '.1', '--duplicate-ratio', '.05',
+                                      '--base-time', '2026-12-05T12:00:00Z', '--output', str(directory/'events.jsonl')]), 0)
+            plan, workload, _ = fixture(directory, False, 8)
+            seeds = [*plan['warm'], *plan['mixed'],
+                     *(row for batch in plan['batch'] for row in batch),
+                     *(row for batch in plan['batch100'] for row in batch)]
+            generated = lake_history_batches(seeds, plan['anchor'])
+            for declared, batch in zip(plan['lake_history_batches'], generated, strict=True):
+                self.assertNotIn('events', declared)
+                self.assertEqual(declared, dict(as_of=batch['as_of'], event_count=len(batch['events']),
+                                                sha256=digest(batch['events'])))
+                self.assertEqual(len(batch['events']), len({row['event_id'] for row in seeds}))
+                self.assertEqual(len({row['event_id'] for row in batch['events']}), len(batch['events']))
+            self.assertEqual(workload['plan_sha256'], digest(plan))
+
+    def test_warm_microbatches_preserve_committed_archive_index_prefix(self):
+        with TemporaryDirectory() as temporary:
+            lake = Path(temporary)
+            partition = lake / "bronze/ingest_date=2026-12-05"
+            partition.mkdir(parents=True)
+            previous = []
+            rows = [{"event_id": i} for i in range(100)]
+            for batch in range(4):
+                write_warm_batch(partition, rows, batch, 4)
+                current = bronze_index(lake)
+                self.assertEqual(current[:-1], previous)
+                self.assertEqual(current[-1]["event_count"], 25)
+                previous = current
+
     def test_paired_lake_checks_both_files_in_core_and_streaming_directories(self):
         with TemporaryDirectory() as temporary:
             for names in (("v1-1", "v2-1"), ("v1-50-1", "v2-50-1")):

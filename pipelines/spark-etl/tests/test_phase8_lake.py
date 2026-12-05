@@ -107,7 +107,12 @@ def test_late_merge_compaction_and_cross_engine_oracle(tmp_path):
     ])
     spark = spark_for(config)
     try:
-        run_iceberg(spark, config, index)
+        from unittest.mock import patch
+        from etl.iceberg_lake import _merge
+        with patch("etl.iceberg_lake._merge", wraps=_merge) as merged_calls:
+            first_run = run_iceberg(spark, config, index)
+            assert all(call.args[1] != "events" for call in merged_calls.call_args_list)
+            assert first_run["timing_ms"]["silver"] > 0 and first_run["timing_ms"]["gold"] > 0
         root = lake / "iceberg"
         first = generation(root)
         assert spark.table(FUNNEL).where("session_id = 'session'").first().terminal_outcome == "CART_ABANDONED"
@@ -131,7 +136,7 @@ def test_late_merge_compaction_and_cross_engine_oracle(tmp_path):
 
         def seed_small_files():
             # Use the same rows to give the compaction procedure four independent input files.
-            data = spark.table(TABLE).where("event_date = DATE '2026-01-02'").localCheckpoint(eager=True)
+            data = spark.table(TABLE).where("event_date >= DATE '2026-01-01' AND event_date < DATE '2026-02-01'").localCheckpoint(eager=True)
             data.repartition(4).writeTo(TABLE).option("distribution-mode", "none").overwritePartitions()
             data.unpersist()
 
@@ -193,5 +198,21 @@ def test_dlq_replay_twice_recovers_eligible_rows_once(tmp_path):
         assert silver.count() == silver.select("event_id").distinct().count() == 11
         assert silver.where("event_type = 'checkout_completed' AND total_amount = 12.34").count() == 10
         assert spark.table(FUNNEL).agg(F.sum("order_revenue")).first()[0] == Decimal("123.40")
+    finally:
+        spark.stop()
+
+
+def test_reconciliation_preserves_decimal_nulls_and_duplicate_multiplicity(tmp_path):
+    from etl.iceberg_lake import _same_rows
+    config = EtlConfig(tmp_path, 'local[2]', '1024m', 2, 300_000, None, None, AS_OF)
+    spark = spark_for(config)
+    try:
+        schema = 'id string, amount decimal(18,2)'
+        expected = spark.createDataFrame([('x', Decimal('9999999999999999.99')), ('y', None)], schema)
+        _same_rows(expected, expected)
+        with pytest.raises(InputError, match='reconciliation'):
+            _same_rows(expected.unionByName(expected), expected)
+        with pytest.raises(InputError, match='reconciliation'):
+            _same_rows(spark.createDataFrame([('x', Decimal('9999999999999999.98')), ('y', None)], schema), expected)
     finally:
         spark.stop()

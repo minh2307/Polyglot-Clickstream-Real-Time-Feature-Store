@@ -2,9 +2,11 @@
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -124,6 +126,28 @@ def canonical_bronze(records, anchor):
     return [dict({key: event[key] for key in fields if key in event}, ingested_at=anchor) for event in records]
 
 
+def lake_history_batches(events, anchor):
+    # Reconstruct the same seed independently of k6 route order (streaming can repeat batch100).
+    seed = {event["event_id"]: event for event in events}
+    ordered = [seed[key] for key in sorted(seed)]
+    batches = []
+    for days in (8, 6, 4, 2):
+        delta = timedelta(days=days)
+        as_of = (datetime.fromisoformat(anchor) - delta).isoformat().replace("+00:00", "Z")
+        batch = canonical_bronze(deepcopy(ordered), as_of)
+        prefix = f"h{days:02}_"
+        for event in batch:
+            event["event_id"] = "evt_" + prefix + event["event_id"].removeprefix("evt_")
+            for key in ("session_id", "user_id"):
+                event[key] = prefix + event[key]
+            if "order_id" in event["payload"]:
+                event["payload"]["order_id"] = prefix + event["payload"]["order_id"]
+            event["event_timestamp"] = (datetime.fromisoformat(event["event_timestamp"]) - delta
+                                        ).isoformat().replace("+00:00", "Z")
+        batches.append({"as_of": as_of, "events": batch})
+    return batches
+
+
 def fixture(directory, smoke, phase=7, streaming_suite=False):
     corpus, metadata = directory / "events.jsonl", directory / "events.manifest.json"
     manifest = json.loads(metadata.read_bytes())
@@ -181,6 +205,10 @@ def fixture(directory, smoke, phase=7, streaming_suite=False):
     }
     if phase >= 8:
         plan["lake_replay"] = lake_replay_fixture(anchor)
+        plan["lake_warm_batches"] = 4
+        history = lake_history_batches(valid, anchor)
+        plan['lake_history_batches'] = [dict(as_of=batch['as_of'], event_count=len(batch['events']),
+                                            sha256=digest(batch['events'])) for batch in history]
     workload = {key: manifest[key] for key in ("seed", "events", "dirty_rate", "late_rate", "base_time", "dataset_sha256")}
     sys.path.insert(0, str(ROOT / "tools/simulator/src"))
     from simulator.generator import CATALOG, SEARCH_TERMS
@@ -191,6 +219,8 @@ def fixture(directory, smoke, phase=7, streaming_suite=False):
         catalog_sha256=digest([{**item, "price": str(item["price"])} for item in CATALOG]),
         mixed_vus=8, batch_vus=2, batch_size=50, warmup_seconds=2, request_timeout_ms=5000,
     )
+    if phase >= 8:
+        workload['initial_state_sha256'] = digest({'online': warm, 'lake_history': plan['lake_history_batches']})
     if streaming_suite:
         plan["products"] = sorted({item["product_id"] for item in CATALOG} | set(products))
         plan["mixed"].extend(batch100)
@@ -229,6 +259,23 @@ def verify_paired_lake(directories):
     require(inputs[0] == inputs[1], "Bronze input bytes differ across the paired Phase 8 runs")
     reports = [json.loads((directory / "cutover.json").read_bytes()) for directory in directories]
     require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
+
+
+def write_warm_batch(partition, rows, batch, batches):
+    start, end = len(rows) * batch // batches, len(rows) * (batch + 1) // batches
+    name = "warm.jsonl" if batches == 1 else f"warm-{batch:03d}.jsonl"
+    (partition / name).write_bytes(b"".join(map(encoded, rows[start:end])))
+
+
+def incremental_silver_count(incremental, initial, warm, *, iceberg):
+    # Iceberg reports the whole table, while frozen V1 reports only rewritten date partitions.
+    if iceberg:
+        previous = initial["valid_rows_deduped"]
+    else:
+        written = set(incremental["written_event_dates"])
+        previous = sum(datetime.fromisoformat(event["event_timestamp"]).astimezone(timezone.utc).date().isoformat()
+                       in written for event in warm)
+    return incremental["valid_rows_deduped"] - previous
 
 
 def memory_bytes(display):
@@ -598,10 +645,27 @@ class Collection:
             # Keep live CDC timestamps in raw evidence and use a shared anchor for paired lake inputs.
             warm_batch = canonical_bronze(warm_batch, anchor)
             clean = canonical_bronze(clean, anchor)
-        (warm_part / "warm.jsonl").write_bytes(b"".join(map(encoded, warm_batch)))
-        if self.iceberg:
-            write(self.lake / "bronze-index.json", bronze_index(self.lake))
-        initial, _ = self.etl("spark", "--step", "all", "--as-of", anchor)
+        warm_batches = plan.get("lake_warm_batches", 1)
+        history_seed = [*plan['warm'], *plan['mixed'],
+                        *(event for batch in plan['batch100'] for event in batch),
+                        *(event for batch in plan['batch'] for event in batch)]
+        history_batches = (lake_history_batches(history_seed, anchor)
+                           if plan.get('lake_history_batches') else [])
+        for declared, history in zip(plan.get('lake_history_batches', []), history_batches, strict=True):
+            require(declared == dict(as_of=history['as_of'], event_count=len(history['events']),
+                                     sha256=digest(history['events'])), 'Historical lake fixture differs from its plan')
+            day = history['as_of'][:10]
+            partition = archive / f'ingest_date={day}'
+            partition.mkdir()
+            write_warm_batch(partition, history['events'], 0, 1)
+            if self.iceberg:
+                write(self.lake / 'bronze-index.json', bronze_index(self.lake))
+            self.etl('spark', '--step', 'all', '--as-of', history['as_of'], '--ingest-date', day)
+        for warm_index in range(warm_batches):
+            write_warm_batch(warm_part, warm_batch, warm_index, warm_batches)
+            if self.iceberg:
+                write(self.lake / "bronze-index.json", bronze_index(self.lake))
+            initial, _ = self.etl("spark", "--step", "all", "--as-of", anchor)
         self.artifact(write(self.evidence / "spark-initial.json", initial))
         # Iceberg checkpoints an immutable archive. Preserve warm Bronze on both Phase 8 sides
         # and select the increment below with a distinct, matched ingest partition.
@@ -623,12 +687,16 @@ class Collection:
         if self.iceberg:
             shutil.copyfile(self.lake / "iceberg/dq-report.json", self.evidence / "dq-report.json")
             compaction, _ = self.etl("spark", "compact")
+            require(compaction["rewritten_data_files"] >= 4,
+                    "Phase 8 fixture did not create an eligible fragmented partition")
             summary["compaction"] = compaction
         files = [p for p in self.lake.rglob("*") if p.is_file()]
         active = [p.stat().st_size for layer in ("silver", "gold") for p in (self.lake / layer).rglob("*.parquet")]
         b2s, s2g = summary["bronze_to_silver"], summary["silver_to_gold"]
         spark = {key: b2s[key] for key in ("input_files", "raw_rows", "quarantined_rows")}
-        spark["valid_rows_deduped"] = b2s["valid_rows_deduped"] - initial["bronze_to_silver"]["valid_rows_deduped"]
+        warm_rows = chain(warm_batch, *(batch["events"] for batch in history_batches))
+        spark["valid_rows_deduped"] = incremental_silver_count(
+            b2s, initial["bronze_to_silver"], warm_rows, iceberg=self.iceberg)
         require(spark["valid_rows_deduped"] == len(clean) and b2s["quarantined_rows"] == len(dirty) + len(labeled),
                 f"Spark counts do not reconcile: valid {spark['valid_rows_deduped']}/{len(clean)}, "
                 f"quarantined {b2s['quarantined_rows']}/{len(dirty) + len(labeled)}")
@@ -923,6 +991,7 @@ def main(argv=None):
                                             commit_sha=refs[release],
                                             release_image_digests={key: images[key] for key in image_names},
                                             suites=[dict(name="core", workload=workload, environment=env, runs=[])])
+                write(rawdir / f"{release}-collection.json", results[release])
             for tier in ((50, 100) if streaming_suite else (0,)):
                 suites = {}
                 for release in releases:
@@ -954,6 +1023,8 @@ def main(argv=None):
                                                 False, args.phase, args.model_dir, tier)
                         try:
                             run = collectors.run(index, plan, dirty, provenance[release])
+                            write(evidence / "run.json", run)
+                            validate(run, "Run", f"{release}/{index}", directory, True)
                         finally:
                             collectors.close()
                         if args.phase == 10 and release == "v2":
@@ -966,7 +1037,10 @@ def main(argv=None):
                                       "post_recovery_parity_discrepancies", "duplicate_side_effects")
                             run["chaos"] = {key: report[key] for key in fields}
                             run["chaos"]["report"] = collectors.artifact(write(evidence / "chaos.json", report))
+                        write(evidence / "run.json", run)
+                        validate(run, "Run", f"{release}/{index}", directory, True)
                         suites[release]["runs"].append(run)
+                        write(rawdir / f"{release}-collection.json", results[release])
                     if args.phase >= 8 and len(releases) == 2:
                         verify_paired_lake([rawdir / (f"{release}-{tier}-{index}" if tier else f"{release}-{index}")
                                             for release in releases])

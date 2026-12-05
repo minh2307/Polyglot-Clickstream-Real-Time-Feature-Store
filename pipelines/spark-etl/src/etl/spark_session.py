@@ -24,6 +24,7 @@ def create_spark_session(
         .config("spark.default.parallelism", str(shuffle_partitions))
         .config("spark.ui.enabled", "false")
         .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.iceberg.planning.preserve-data-grouping", "true")
     )
     if extra_conf:
         for k, v in extra_conf.items():

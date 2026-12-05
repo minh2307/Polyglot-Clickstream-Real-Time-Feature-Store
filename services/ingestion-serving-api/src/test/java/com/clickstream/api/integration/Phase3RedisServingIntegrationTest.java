@@ -43,7 +43,8 @@ import static org.mockito.Mockito.reset;
         properties = {
                 "app.redis.key-prefix=p3java:",
                 "app.abandon.worker-enabled=false",
-                "app.abandon.lease-duration-ms=60000"
+                "app.abandon.lease-duration-ms=60000",
+                "app.streaming.exact-enabled=true"
         }
 )
 class Phase3RedisServingIntegrationTest {

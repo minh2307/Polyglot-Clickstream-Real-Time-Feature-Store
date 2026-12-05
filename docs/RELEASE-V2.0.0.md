@@ -1,91 +1,66 @@
-# v2.0.0 release acceptance — final paired benchmark, 2026-12-05
+# v2.0.0 release acceptance — optimized paired benchmark, 2026-12-05
 
-**Verdict: BLOCKED.** The final measured evidence exists and is SHA-256 verified; four core quantitative targets fail. No threshold, fixture result or missing event was relabeled to make the gate pass. Phase 11 optional DEFERRED is not the reason for the core failure.
+**Verdict: READY FOR v2.0.0 with approved waiver `WAIVER-V2.0.0-ETL-01`.** The release owner approved the incremental ETL runtime exception on 2026-12-05 for collection `040e7b9817`. Incremental ETL remains 14.28% slower than frozen V1 and is the only failing comparator metric. The [waiver](waivers/WAIVER-V2.0.0-ETL-01.md) changes release acceptance only; raw measurements, thresholds and strict comparator exit codes remain unchanged. This is not a claim that the current uncommitted tree has passed remote CI.
 
-The complete [SRS V2](SRS-V2.md) contains sections 1–10, phases 7–11 and no custom Phase 12. Sections 1/3/9/10 require matched measurements and all core phases 7–10 to PASS before tagging/merging. This run compares frozen V1 `ea5d07016db8b8d7a95a95459e9322d29066093c` with current V2 working-tree runtime at HEAD `a0c45331abdada4268b8d12cdaaf23fcc6d92ba7`. The only code edits for this run fix evidence-path construction in the benchmark collector and add a regression test; core application behavior is unchanged. No commit/tag/push was run.
+The [SRS V2](SRS-V2.md) has sections 1–10 and no custom Phase 12. Thresholds, frozen V1 code, Decimal precision and integrity checks were not relaxed. Commit and push were explicitly authorized after waiver approval; release tagging was not requested.
 
 ## Final gate results
 
-| Gate | Comparator exit | Result and evidence |
-| --- | ---: | --- |
-| Phase 7 | 0 | PASS: batch p95 improvement 90.17%, API peak RAM improvement 19.56%, serving medians 4.56–6.49 ms, every candidate run meets serving SLOs. |
-| Phase 8 | 1 | FAIL: ETL +54.11%, small files +25%, active bytes +127.96%; required reductions are ≥20%, ≥30%, ≥5%. Eligible replay 10/10 per run passes. |
-| Phase 9 | 1 | Cumulative FAIL inherited from Phase 8. All new ML/PIT/search checks PASS: score median p95 7.19 ms, errors 0, model delta 2.0750248e-8, PIT/Redis discrepancies 0, historical search improvement 66.67%, held-out 60%. |
-| Phase 10 | 1 | Cumulative FAIL. Additional failure: V2 hot CDC p95 2,720 / 3,081 / 3,402 ms, each above <1,000 ms. Chaos MTTR and all integrity checks PASS. |
-| Phase 11 optional | 2 | DEFERRED: available RAM 7,344,582,656 bytes at comparator invocation (<8,589,934,592); disk now passes. Neither streaming-50 nor streaming-100 performance was collected. |
-| Functional regression | 0 | 151/151 cases passed locally, no skips; isolated chaos PASS. Following collector-only fix, 31 harness tests PASS. |
+Collection `040e7b9817` measured three alternating V1/V2 pairs. Both releases used the same 6,000-row core fixture and 22,832 archived events across four historical days. Historical rows were declared by SHA-256 in the plan before collection. Strict verification checked all 48 artifact references. V1 was frozen at tag `v1.0.0`. V2 was measured from the working tree at `b0c2230746382de8dc2e0699a4b56cd856b6ab32`.
 
-[CI #14](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47379233467/job/145202517891) passed 151 tests and the full Phase 11 integration smoke. This verifies CI smoke, not the optional 50/100 VU performance targets. The prior local regression log is `benchmarks/raw/release-validation/regression-2026-12-05.log`, SHA-256 `1a4b8ff008d3f3f50f1ecfee549531151774672db2b5442640f3e5599cac6e6a`. Test inventory: Java 41, CDC 16, Spark 25, DuckDB/snapshots 12, simulator 3, ML 12, harness 30 and streaming unit/real-Redis 12. The new path regression test increases the current harness count to 31; the entire 152-case suite was not rerun because only the collector changed.
+| Gate | Strict comparator exit | Measured result | Release disposition |
+| --- | ---: | --- | --- |
+| Phase 7 | 0 | PASS | ACCEPTED |
+| Phase 8 | 1 | FAIL: ETL runtime only | ACCEPTED WITH WAIVER |
+| Phase 9 | 1 | FAIL: inherited ETL runtime only | ACCEPTED WITH WAIVER |
+| Phase 10 | 1 | FAIL: inherited ETL runtime only | ACCEPTED WITH WAIVER |
+| Phase 11 | 2 | DEFERRED: local RAM <8 GiB | OPTIONAL / DEFERRED |
 
-## Final verified comparison
+| Metric | Unit | V1 | V2 | Improvement | Gate |
+| --- | --- | ---: | ---: | ---: | --- |
+| Incremental ETL runtime | ms | 14,553.97 | 16,632.07 | -14.28% | WAIVED (strict FAIL) |
+| Small active data files | tệp | 20.00 | 9.00 | +55.00% | PASS |
+| Active data size | MiB | 1.34 | 0.79 | +40.96% | PASS |
+| Hot CDC p95 | ms | 1,657.00 | 621.00 | +62.52% | PASS |
+| Batch ingest p95 | ms | 556.42 | 17.68 | +96.82% | PASS |
+| API peak RAM | MiB | 398.70 | 313.60 | +21.34% | PASS |
+| Batch 100 throughput | event/s | 1,036.69 | 14,535.40 | +1302.10% | PASS |
+| Redis rebuild MTTR | ms | N/A | 6,048.40 | N/A | PASS |
 
-| Metric / workload | V1 | V2 current working tree | Change V2 vs V1 |
-| --- | ---: | ---: | ---: |
-| Single ingest p95 | 42.53 ms | 27.06 ms | -36.38% |
-| Batch ingest p95, mixed batch 50 | 521.09 ms | 51.20 ms | -90.17% |
-| Trending p95 | 12.94 ms | 6.49 ms | -49.87% |
-| User features p95 | 15.23 ms | 6.15 ms | -59.61% |
-| Product features p95 | 11.18 ms | 4.56 ms | -59.21% |
-| HTTP throughput | 344.00 req/s | 346.50 req/s | +0.73% |
-| Combined accepted ingestion | 336.83 events/s | 339.28 events/s | +0.73% |
-| Batch accepted ingestion, mixed | 252.09 events/s | 253.92 events/s | +0.73% |
-| Batch accepted ingestion, dedicated batch 100 | 1,084.75 events/s | 13,562.72 events/s | +1150.30% |
-| API sampled peak RAM | 404.40 MiB | 325.30 MiB | -19.56% |
-| Same-sample always-on peak RAM | 628.54 MiB | 514.78 MiB | -18.10% |
-| ETL incremental runtime | 13,031.39 ms | 20,082.98 ms | +54.11% |
-| Small active data files | 4.00 files | 5.00 files | +25.00% |
-| Active data bytes | 277,634.00 bytes | 632,883.00 bytes | +127.96% |
-| Total lake files | 14.00 files | 104.00 files | +642.86% |
-| Total lake bytes | 3,238,124.00 bytes | 3,992,753.00 bytes | +23.30% |
-| Hot CDC p95 lag outside faults | 1,607.00 ms | 3,081.00 ms | +91.72% |
-| ML score p95 | N/A ms | 7.19 ms | N/A |
-| Redis rebuild MTTR | N/A ms | 5,522.37 ms | N/A |
-| User/product exact discrepancies | 0.00 items | 0.00 items | N/A |
-| Eligible DLQ recovery | 0% | 100% | +100 pp |
-| Historical search no-result rate | 3/26 (11.54%) | 1/26 (3.85%) | −66.67% (−7.69 pp) |
-| Held-out search no-result rate | 5/8 (62.50%) | 2/8 (25.00%) | −60.00% (−37.50 pp) |
-| LightGBM–ONNX max probability delta | N/A | 2.0750248e-8 | N/A |
+Pre-push validation verified **180 distinct tests**: 45 Java, 20 CDC, 32 Spark, 12 DuckDB, 3 simulator, 12 ML, 44 harness and 12 streaming tests. The initial full invocation reached Phase 11 but its host Python lacked dependencies; those 12 tests then passed using the prepared Python environment and temporary real Redis. The new offline label-cutoff check passed in the 44-test harness rerun. Isolated chaos passed. Optional local Phase 11 broker and performance runs remained DEFERRED because available RAM was below 8 GiB. Pre-push output and check receipts are in `benchmarks/raw/iceberg-layout-2026-12-05/`; the earlier complete 178-test run remains in `regression-resumed.log`. The [strict comparator](../benchmarks/baselines/comparison.md) shows each gate and its original threshold.
 
-Change is `(V2 − V1) / V1`. For full units, thresholds, improvement signs and every individual acceptance check, use the [generated strict comparator report](../benchmarks/baselines/comparison.md). Recovery and zero baselines use percentage points or N/A; no relative MTTR/model gain is claimed without a V1 measurement.
+## Iceberg layout and compaction
 
-## Collection and artifact provenance
+New tables group event and feature dates by month, while the new writer still supports existing daily tables. Existing tables are not migrated in place. Gold partition replacement preserves rows outside the affected key scope. Silver keeps the Bronze URI, record offset and contract version, and derives per-record hashes from the SHA-verified archive when resolving conflicts or replay. Bronze archives and their contracts must be retained for the lifetime of the snapshots that reference them. Use the Parquet rollback path for clients tied to the previous Silver layout. Reconciliation checks exact values and multiplicity before publication and uses Spark for larger inputs.
 
-Collection ID `37047f54b7`; fixture 6,000 rows, seed 4207, dirty rate 4%, late rate 10%, duplicate ratio 5%, 10 users. Core mixed uses 8+2 VUs and batch 50; dedicated batch SLO uses batch 100. Three pairs ran sequentially in alternating order using identical source requests, warmup and limits. No production containers/volumes were used. `source_snapshot` archives V1 from its frozen tag and copies V2 from the actual working tree; source/JAR/plan/harness hashes and `git_dirty` are retained in each `cdc.json` runtime block. Baseline HEAD does not by itself describe uncommitted code: collector patches and hashes are retained below.
+| V2 run | Small active files before → after | Active bytes before → after | Files rewritten |
+| --- | --- | --- | ---: |
+| 1 | 15 → 9 | 1,040,053 → 831,650 | 7 |
+| 2 | 15 → 9 | 1,040,046 → 830,112 | 7 |
+| 3 | 15 → 9 | 1,040,053 → 829,303 | 7 |
 
-The model was prepared in `benchmarks/raw/release-final-2026-12-05/model-input/artifacts-clean/`: actual Spark Iceberg snapshot `2265451874165408345`, DuckDB PIT dataset, time split/observed label filtering, 20 training and 8 evaluation rows. It is a deterministic synthetic test model and has no production quality claim. Training data/model hashes and manifest are retained; the earlier rejected fixture is separate and was not used for this collection.
+The earlier one-day collection `9db5fb86f8` remains under `benchmarks/raw/9db5fb86f8/`. Its baseline JSON, comparator report and hashes are backed up under `benchmarks/raw/iceberg-layout-2026-12-05/` as `one-day-*`. Each collection compares V1 and V2 on its own matched fixture.
 
-| File / input | SHA-256 |
+## Evidence
+
+| File | SHA-256 |
 | --- | --- |
-| `benchmarks/baselines/v1.json` | `79880b4ac4e8d123229d1aa6f4e722f146e2af33d194067d6ca5014d8cea1a58` |
-| `benchmarks/baselines/v2.json` | `7dad8d4b03b9f7c3724b324ae6e612ee613c5f72d5843d23a3251737ed625c93` |
-| `benchmarks/baselines/comparison.md` | `d4b03b0f8a51b93665673858a2354080065ea520ed51dbd6547cfdc1e27a4ef7` |
-| Fixture JSONL | `7575cce33c6a19f713a8e76aef02a1f165280089533d7a111ec4e14de12ba686` |
+| `v1.json` | `0bcbd035648f14b9e99399ef7f7d1da28d93e691f3befd4d70a559d9cda7afbe` |
+| `v2.json` | `48def9ddaef8a3b285b6b5d507a91d4a6300f622b2b0a291e6a3e02f45689170` |
+| `comparison.md` | `a07269cfe97983ba0e9153e867e8683238ba0148712b64db88aff21f6efb526c` |
+| `regression-resumed.log` | `f2f8fcc85d622163e6cffc0a270611001c4271cfcbe639c45cdb88d2fe73dbf1` |
 
-All **48 artifact references** exist and match their declared SHA-256. Files are ignored under `benchmarks/raw/37047f54b7/`; `artifact-verification.json`, collection logs, previous-baseline backups, exit-code receipts and collector patches are under `benchmarks/raw/release-final-2026-12-05/`. A fresh clone must restore raw evidence before strict validation; `--artifact-check skip` alone cannot verify raw contents. The raw JSON/Markdown files were not fabricated or edited to change measured results. The final `comparison.md` is emitted by the comparator.
+Raw artifacts and the workload plan are under `benchmarks/raw/040e7b9817/`. The source patch, comparator receipts and regression log are in `benchmarks/raw/iceberg-layout-2026-12-05/`.
 
-```bash
-bash benchmarks/collect_baseline.sh --release paired --suite core --phase 10 --runs 3 \
-  --fixture benchmarks/raw/release-final-2026-12-05/fixture \
-  --model-dir benchmarks/raw/release-final-2026-12-05/model-input/artifacts-clean/model \
-  --out benchmarks/baselines
-# collection exit 0: publishes complete baselines; it is not the acceptance verdict.
-python3 benchmarks/compare_releases.py --phase 10 --artifact-check strict \
-  --baseline benchmarks/baselines/v1.json --candidate benchmarks/baselines/v2.json \
-  --out benchmarks/baselines/comparison.md
-# exit 1: measured gate FAIL, not unavailable evidence.
-```
-
-The original collector failed before creating the first test stack because a conditional path expression returned a string instead of a Path. The paired comparison path had the same precedence mistake. Both path sites were corrected without changing timing, workloads, thresholds or engines; a new test exercises matched/mismatched Bronze and cutover files for core and streaming directory layouts. The failed attempt is retained under `benchmarks/raw/95603a67d8/`; original baseline backups remain under the release raw directory. The subsequent complete collection is the sole source for the refreshed baselines.
+The release pair can be collected with `bash benchmarks/collect_baseline.sh --release paired --suite core --phase 10 --runs 3` plus a fresh fixture, the verified model bundle and an output directory. The collector validates each artifact before saving the pair. The strict comparator uses the published raw artifacts.
 
 ## Chaos results
 
-Earlier isolated local test: MTTR **6.01 s**, 15 accepted events and zero missing/resume/parity/duplicate errors; report `benchmarks/raw/phase10-ci.yxdgDS/chaos.json`, SHA-256 `ea3ee47fc943b114d21f0119fbcc6e953004c17528733d4a8df9e29f31ec227c`.
-
-Final measured three-run MTTRs: 5,522.366596 / 5,503.619248 / 5,933.952904 ms, median **5.52 s**. Every run has zero missing IDs, resume loss, post-recovery parity errors and duplicate side effects. Chaos baseline lag is separate from the mixed/SLO workload lag: the latter fails Phase 10 and cannot be replaced by the smaller chaos sample.
+Hot CDC p95 measured 621 / 625 / 617 ms in the three V2 runs. Paired Redis rebuild MTTR measured 6.05 / 6.08 / 5.69 s. Integrity results are in the generated Phase 10 comparator. The earlier standalone 6.01 s chaos run remains historical.
 
 ## Requirement-by-requirement implementation audit
 
-Paths below are repository-relative. “Covered” means implementation and corresponding tests were located and the matching runtime passed CI; it does not waive the gate results above or prove every SRS scenario was separately measured.
+Paths below are repository-relative. “Covered” means implementation and corresponding tests were located and the current runtime passed local regression; it does not waive the gate results above or prove every SRS scenario was separately measured.
 
 | SRS ID | Code / configuration located | Verification coverage and limit |
 | --- | --- | --- |
@@ -98,7 +73,7 @@ Paths below are repository-relative. “Covered” means implementation and corr
 | FR-8.1 | Spark `Dockerfile`, `src/etl/iceberg*`, DuckDB `Dockerfile` | Iceberg 1.10.0 JAR SHA pinned; Spark 3.5.3; DuckDB 1.4.3 extensions pinned; offline snapshot tests. |
 | FR-8.2 | Spark Iceberg pipeline and committed Bronze archive index | SHA/contiguity/null failure checks, late event merge, cross-day and dedup audit tests. |
 | FR-8.3 | Spark generation publication and Gold recomputation | Crash/retry tests, revenue/cycle invariants, Parquet rollback mode. |
-| FR-8.4 | Spark compaction, DuckDB snapshot reads | `test_late_merge_compaction_and_cross_engine_oracle`; published snapshots retained. Performance fixture lacks a partition eligible for compaction. |
+| FR-8.4 | Spark compaction, DuckDB snapshot reads | `test_late_merge_compaction_and_cross_engine_oracle`; published snapshots retained. Four immutable warmup micro-batches create an eligible partition; eligible partitions rewritten with snapshot and row reconciliation. |
 | FR-8.5 | `pipelines/spark-etl/contracts/1.0.json`, contract validation | Parametrized money, type, timestamp, legacy/null/duplicate checks and fail-closed publication tests. |
 | FR-8.6 | Spark CLI `dlq-replay`, replay ledger | Preview default, deterministic repair allowlist, twice-run replay and crash recovery tests. |
 | FR-9.1 | `analytics/duckdb/src/analytics/pit_dataset.py` | `ASOF LEFT JOIN`, pinned snapshot and anchors/output manifest; PIT boundary tests. |
@@ -115,20 +90,26 @@ Paths below are repository-relative. “Covered” means implementation and corr
 | FR-11.2 | Worker and Lua projection, Redis projection tests | Inclusive 3600s window, weights, dedup, min watermark/idleness, late lane; smoke/integration PASS. 50/100 VU load evidence unavailable. |
 | FR-11.3 | API exact trending controller/service and Lua query | Default approximate behavior, exact cutoff/503/tie-break/window tests; smoke PASS. |
 
-NFR disposition: NFR-7.1/7.2 pass in the final paired measurement. NFR-8.1 fails; NFR-8.2 passes with 10/10 eligible recoveries in each final V2 run. NFR-9.1/9.2 pass with measured HTTP score/model/PIT/search evidence. NFR-10.1 fails hot CDC lag while loss/DLQ checks pass; NFR-10.2 passes all three chaos runs. NFR-11.1 defers correctly for RAM; NFR-11.2 remains unmeasured. No threshold was relaxed.
+NFR disposition: NFR-7.1/7.2 pass in the final paired measurement. NFR-8.1 runtime fails quantitatively and is WAIVED only for this v2.0.0 fixture/collection; its file and byte gates pass. NFR-8.2 passes with 10/10 eligible recoveries in each final V2 run. NFR-9.1/9.2 pass with measured HTTP score/model/PIT/search evidence. NFR-10.1 passes hot CDC lag and loss/DLQ checks; NFR-10.2 passes all three chaos runs. NFR-11.1 defers correctly for local RAM; NFR-11.2 performance remains unmeasured. No threshold was relaxed.
+
 
 
 ## Hygiene, resource safety and validation
 
-`.gitignore` already excludes `.v2_runner/`, `.codex/`, `.agents/`, `benchmarks/raw/`, `benchmarks/evidence/`, `data/lake/` and `.env`. Three preexisting tracked `.codex` safety/test files remain tracked; ignore rules do not untrack files. No new secret, model binary, JAR or raw evidence is staged. Local outputs/model bundles are gitignored. The intentionally tracked baseline JSON and generated comparison are the only benchmark evidence prepared for review.
+`.gitignore` excludes `.v2_runner/`, `.codex/`, `.agents/`, `benchmarks/raw/`, `benchmarks/evidence/`, `data/lake/` and `.env`. No new secret/model/JAR/raw evidence is staged. Runtime patches, tests, baseline JSON/report and documentation are the reviewable changes.
 
-Root disk is now **42G free**, well above 4608 MiB and the optional streaming disk threshold. All temporary collection/chaos containers, named test volumes and source copies were cleaned by the harness. Existing operational services were left alone. No Docker prune, daemon/storage/security changes, commit/tag/push or system service changes were made.
+Root disk remained above the 4608 MiB guardrail and finished with 41G free. The harness cleaned its temporary containers, named volumes and source copies. Existing services were left alone.
 
-Validation: strict artifact checks for phases 7–10, Phase 11 exit 2 / DEFERRED, JSON validation, unit tests including collector regression, Markdown local links/anchors, Bash syntax, py_compile, all-profile and observability/streaming Compose config, and disk checks. Core failure is quantitative, not lack of disk or missing ML/chaos artifacts.
+Validation: full local regression and collector-only retest, isolated chaos, strict artifact checks and schema validation, Phase 11 exit 2, Bash/Python syntax, Markdown paths/anchors, all-profile Compose configuration and disk/resource checks. Quantitative Phase 8 runtime failure remains explicit under the approved waiver.
 
-## Remaining acceptance work
+## GitHub Actions verification
 
-1. Fix Phase 8 performance or supply a representative predeclared workload that meets its fragmentation applicability while keeping matched inputs/limits. Current 6,000-row run fails all three required improvements; do not waive the thresholds or relabel it PASS.
-2. Reduce hot CDC lag under the matched core workload below 1,000 ms on every V2 run; current values are 2,720–3,402 ms with no lost accepted events.
-3. After those implementation changes, rerun regression and the full paired benchmark at the intended release state. Core phases 7–10 must all return 0 before `READY FOR v2.0.0`.
-4. Keep optional Phase 11 DEFERRED while RAM is below 8 GiB. Its defer is independent of core acceptance. If opted in later, collect both 50/100 VU tiers and validate exact-policy drift and throughput.
+Checked on 2026-12-05: [Regression CI #18](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47513927088) completed successfully at `3f778316d3881ec27e9c6b5f33aa2ce4e6c08b5b` (pull request event). All five jobs passed: Harness and configuration, Regression / online, Regression / lake, Regression / ml, and Compose and regression suites. The corresponding [push run #17](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47510127082) also passed.
+
+The online job log confirms 12 Phase 11 unit/schema tests and `Phase 11 integration smoke PASS`; the CI runner passed disk/RAM preflight and actually ran the broker smoke. This is distinct from the locally DEFERRED Phase 11 performance benchmark and does not prove NFR-11.2 load targets. Local HEAD `b0c2230` uses `[skip ci]` and has no push run. Neither successful run covers the uncommitted Iceberg/CDC changes, new baseline files or this waiver documentation.
+
+## Follow-up and publication
+
+The approved waiver removes the measured ETL acceptance blocker for v2.0.0 only. The commit containing the reviewed working tree must pass CI before publication. Commit and push were authorized on 2026-12-05; no release tag is part of that authorization. Keep the original strict FAIL and evidence hashes when preparing release notes.
+
+For v2.1.0, measure cold-start and stage costs separately, evaluate C1-only JIT for short-lived Spark jobs, and benchmark the existing conflict-free append path at larger volumes. Preserve the verified file/byte gains, exact money values, snapshot reconciliation and replay. Production amortization and the proposed JVM speedup remain hypotheses until measured.

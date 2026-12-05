@@ -219,12 +219,14 @@ python3 benchmarks/compare_releases.py --phase 7 --artifact-check strict \
   --out /tmp/release-phase7.md
 ```
 
-Streaming unit tests require its Python requirements; Redis tests skip without `STREAM_TEST_REDIS_URL` pointing to an isolated Redis with AOF. Strict comparison requires the ignored raw evidence archive locally; `--artifact-check skip` only checks schema/metadata/numbers and cannot verify raw SHA bytes. The committed pair now contains final Phase 10 measurements; strict comparison returns FAIL for Phase 8 performance and CDC lag, not missing evidence.
+Streaming unit tests require its Python requirements; Redis tests skip without `STREAM_TEST_REDIS_URL` pointing to an isolated Redis with AOF. Strict comparison requires the ignored raw evidence archive locally; `--artifact-check skip` only checks schema/metadata/numbers and cannot verify raw SHA bytes. The refreshed pair contains final Phase 10 measurements; strict comparison returns FAIL for Phase 8 performance; Hot CDC now passes. Raw evidence is complete.
 
 Phase 11 script markers identify each step. The failing command/test traceback appears before bounded logs (80 lines per service: Redpanda, streaming Redis, bridge, worker) and project teardown. `mongo-init` runs inside the isolated project, confirms PRIMARY/oplog/majority reads, then dependencies are probed over container DNS. The host smoke test uses the mapped loopback API port; Kafka and Registry are not exposed to the host.
 
 
-Local retest on 2026-12-05 after disk expansion: **151/151 cases PASS, no skip**, including scratch Redis AOF projection tests and isolated Phase 10 chaos (MTTR 6.01 s, zero integrity errors). Local broker smoke remains DEFERRED due to available RAM below 8 GiB; disk is now 42G free. See the [local retest record](RELEASE-V2.0.0.md#chaos-results) for commands, evidence paths and checksums.
+Local retest on 2026-12-05 after disk expansion: **151/151 cases PASS, no skip**, including scratch Redis AOF projection tests and isolated Phase 10 chaos (MTTR 6.01 s, zero integrity errors). Local broker smoke remains DEFERRED due to available RAM below 8 GiB; disk had 42G free at that historical run. See the [local retest record](RELEASE-V2.0.0.md#chaos-results) for commands, evidence paths and checksums.
 
 
-Final paired collection on 2026-12-05 completed under `benchmarks/raw/37047f54b7/` (three alternating pairs, 6,000 rows). All 48 artifact references match SHA-256. Comparator exits: Phase 7 = 0, phases 8/9/10 = 1, Phase 11 = 2 / DEFERRED for RAM. New collector path regression brings the harness to 31 passing tests; original runtime remains covered by the prior 151/151 regression. [Current benchmark acceptance](RELEASE-V2.0.0.md#final-gate-results) details the quantitative failures.
+Pre-push validation verified **180 distinct tests**: 45 Java, 20 CDC, 32 Spark, 12 DuckDB, 3 simulator, 12 ML, 44 harness and 12 streaming tests. The initial full invocation reached Phase 11 but its host Python lacked dependencies; those 12 tests then passed using the prepared Python environment and temporary real Redis. The new offline label-cutoff check passed in the 44-test harness rerun. Isolated chaos passed. Optional local Phase 11 broker and performance runs remained DEFERRED because available RAM was below 8 GiB.
+
+Collection `040e7b9817` used a matched multi-day fixture. See the [current release acceptance](RELEASE-V2.0.0.md#final-gate-results) for comparator exits, SHA-256 verification and all three Iceberg metrics.
