@@ -39,6 +39,7 @@ Thumbs.db
 
 # Local-only audit, agent runners & patches
 docs/audit/
+docs/superpowers/
 .agents/
 .v2_runner/
 *.patch
@@ -50,3 +51,4 @@ benchmarks/raw/
 .chaos_tmp/
 .bench_tmp/
 .codex/
+.playwright-mcp/
