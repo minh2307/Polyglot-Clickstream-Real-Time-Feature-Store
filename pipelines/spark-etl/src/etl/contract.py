@@ -105,7 +105,9 @@ class Contract:
                     if re.fullmatch(pattern, value):
                         value = value.replace(grouping, "").replace(point, ".")
                         break
-            if not re.fullmatch(MONEY, value):
+            scientific_repair = (repair and self.rules['repair'].get('decimal_exponents', False)
+                                 and re.fullmatch(r'[+-]?[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+', value))
+            if not re.fullmatch(MONEY, value) and not scientific_repair:
                 raise ValueError("Invalid monetary syntax")
             value = Decimal(value)
         if type(value) is int:

@@ -1,0 +1,28 @@
+{
+  "version": "1.1",
+  "fields": {
+    "event_id": {"type": "string", "unit": "identifier", "regex": "^evt_[a-zA-Z0-9_-]{8,64}$", "max_bronze_null_rate": 0.05, "reason": "INVALID_EVENT_ID"},
+    "user_id": {"type": "string", "unit": "characters", "max_length": 128, "max_bronze_null_rate": 0.05, "reason": "INVALID_IDENTITY"},
+    "session_id": {"type": "string", "unit": "characters", "max_length": 128, "max_bronze_null_rate": 0.05, "reason": "INVALID_IDENTITY"},
+    "event_timestamp": {"type": "timestamp", "unit": "seconds since Unix epoch", "max_bronze_null_rate": 0.05, "reason": "INVALID_TIMESTAMP"},
+    "ingested_at": {"type": "timestamp", "unit": "seconds since Unix epoch", "max_bronze_null_rate": 0.05, "reason": "INVALID_TIMESTAMP"},
+    "schema_version": {"type": "string", "unit": "MAJOR.MINOR", "regex": "^1\\.[0-9]+$", "legacy_if_absent": "1.0", "reason": "INVALID_SCHEMA_VERSION"},
+    "source": {"type": "string", "unit": "source name", "values": ["web_client", "mobile_client", "simulator"], "legacy_if_absent": "unknown", "reason": "INVALID_SOURCE"}
+  },
+  "timestamp": {"minimum": "1970-01-01T00:00:00Z", "max_future_seconds": 300, "late_threshold_ms": 300000},
+  "money": {"type": "decimal", "unit": "currency major units", "precision": 18, "scale": 2, "min": "0", "max": "9999999999999999.99", "fields": ["price", "unit_price", "cart_value", "total_amount"], "reason": "INVALID_MONEY"},
+  "integers": {"quantity": [1, 2147483647], "result_count": [0, 2147483647], "item_count": [1, 2147483647], "cart_cycle": [1, 2147483647], "idle_duration_sec": [0, 9223372036854775807]},
+  "filters_max_keys": 20,
+  "payload": {
+    "product_view": {"product_id": "text", "category": "text", "price": "money"},
+    "search_query": {"keyword": "text", "result_count": "integer"},
+    "filter_applied": {"filters": "filters"},
+    "add_to_cart": {"product_id": "text", "quantity": "integer", "unit_price": "money"},
+    "remove_from_cart": {"product_id": "text", "quantity": "integer"},
+    "checkout_started": {"cart_value": "money", "item_count": "integer", "items": "items"},
+    "checkout_completed": {"order_id": "text", "total_amount": "money", "item_count": "integer", "items": "items"},
+    "cart_abandon": {"cart_value": "money", "item_count": "integer", "cart_cycle": "integer", "idle_duration_sec": "integer", "abandoned_items": "items", "abandon_reason": "text"}
+  },
+  "system_event_sources": {"cart_abandon": "system_inferrer"},
+  "repair": {"timestamp_explicit_offset": true, "decimal_separators": true, "decimal_exponents": true}
+}

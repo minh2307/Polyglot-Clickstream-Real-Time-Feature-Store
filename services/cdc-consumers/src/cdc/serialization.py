@@ -18,7 +18,7 @@ def to_utc_iso(dt: datetime) -> str:
 def bson_to_json_safe(value: Any, fallback_repr: bool = False) -> Any:
     """Recursively converts BSON types into exact JSON-safe representations without float drift."""
     if isinstance(value, Decimal128):
-        return str(value.to_decimal())
+        return format(value.to_decimal(), 'f')
     if isinstance(value, datetime):
         return to_utc_iso(value)
     if isinstance(value, ObjectId):

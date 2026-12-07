@@ -65,6 +65,24 @@ def test_raw_json_preserves_decimals_and_rejects_duplicate_keys():
     assert parse_record(b'{"n":NaN}') is None
 
 
+@pytest.mark.parametrize(('value', 'expected'), [
+    ('1.85E+7', '18500000.00'), ('1e-2', '0.01'),
+    ('9.99999999999999999E15', '9999999999999999.99'),
+    ('1e-3', None), ('1e16', None), ('-1e2', None), ('NaN', None), ('Infinity', None),
+])
+def test_versioned_scientific_money_repair_is_exact(value, expected):
+    record = view()
+    record['payload']['price'] = value
+    assert Contract.load('1.0').validate(record, AS_OF, repair=True).reason == 'INVALID_MONEY'
+    contract = Contract.load('1.1')
+    assert contract.validate(record, AS_OF).reason == 'INVALID_MONEY'
+    fixed = contract.validate(record, AS_OF, repair=True)
+    if expected is None:
+        assert fixed.reason == 'INVALID_MONEY'
+    else:
+        assert fixed.document['payload']['price'] == expected
+
+
 def test_filter_payload_uses_the_api_json_object_contract():
     contract = Contract.load("1.0")
     payload = {"filters": {"in_stock": True, "categories": ["audio", "desk"], "price": {"max": 50}}}

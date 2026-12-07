@@ -70,6 +70,11 @@ def test_decimal128_serializes_without_float_drift():
     assert isinstance(converted["payload"]["price"], str)
 
 
+def test_decimal128_scientific_notation_serializes_as_plain_decimal():
+    assert bson_to_json_safe({'nested': [Decimal128('1.85E+7'), Decimal128('1E-7')]}) == {
+        'nested': ['18500000', '0.0000001']}
+
+
 def test_cold_consumer_crash_replay_and_independent_checkpoints(mongo_db, tmp_path: Path):
     logger = get_logger("test-cold-crash")
     cp_store = CheckpointStore(mongo_db)
