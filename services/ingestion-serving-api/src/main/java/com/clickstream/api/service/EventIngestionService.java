@@ -25,6 +25,7 @@ import com.mongodb.MongoNodeIsRecoveringException;
 import com.mongodb.MongoNotPrimaryException;
 import com.mongodb.MongoSocketException;
 import com.mongodb.MongoTimeoutException;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.Instant;
@@ -35,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -57,6 +59,8 @@ public class EventIngestionService {
     private final ObjectMapper objectMapper;
     private final MeterRegistry meterRegistry;
     private final int maxBatchSize;
+    private final ConcurrentHashMap<String, Counter> outcomeCounters = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Timer> outcomeTimers = new ConcurrentHashMap<>();
 
     public EventIngestionService(
             EventEnvelopeValidator envelopeValidator,
@@ -259,11 +263,15 @@ public class EventIngestionService {
     }
 
     private void recordOutcome(String eventType, String outcome, long startNanos) {
-        meterRegistry.counter("ingestion_events_total", "event_type", eventType, "outcome", outcome).increment();
-        Timer.builder("ingestion_latency_ms")
-                .tag("outcome", outcome)
-                .publishPercentiles(0.5, 0.95, 0.99)
-                .register(meterRegistry)
+        String counterKey = eventType + ":" + outcome;
+        outcomeCounters.computeIfAbsent(counterKey,
+                k -> meterRegistry.counter("ingestion_events_total", "event_type", eventType, "outcome", outcome))
+                .increment();
+        outcomeTimers.computeIfAbsent(outcome,
+                k -> Timer.builder("ingestion_latency_ms")
+                        .tag("outcome", outcome)
+                        .publishPercentiles(0.5, 0.95, 0.99)
+                        .register(meterRegistry))
                 .record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
     }
 }

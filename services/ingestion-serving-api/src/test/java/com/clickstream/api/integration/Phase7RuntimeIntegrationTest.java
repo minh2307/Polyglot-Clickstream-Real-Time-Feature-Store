@@ -1,5 +1,6 @@
 package com.clickstream.api.integration;
 
+import com.clickstream.api.config.ExactTrendingRedis;
 import com.clickstream.api.filter.IngestRateLimitFilter;
 import com.clickstream.api.service.CartAbandonWorker;
 import com.clickstream.api.service.OnlineFeatureService;
@@ -59,6 +60,10 @@ class Phase7RuntimeIntegrationTest {
             return new TrendingProductsResponse("1h", "5m_bucket_13_approx", Instant.now(), List.of());
         }).when(online).getTrendingProducts("1h", 10);
         assertThat(context.getBeansOfType(IngestRateLimitFilter.class)).isEmpty();
+        assertThat(context.getBeansOfType(ExactTrendingRedis.class)).isEmpty();
+        var exactDisabled = http.getForEntity("/api/v1/trending/products?precision=exact", String.class);
+        assertThat(exactDisabled.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(exactDisabled.getBody()).contains("STORAGE_UNAVAILABLE");
         assertThat(http.getForEntity("/api/v1/trending/products", String.class).getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(virtual).isTrue();
         var missing = http.getForEntity("/api/v1/users/unknown/features", String.class);

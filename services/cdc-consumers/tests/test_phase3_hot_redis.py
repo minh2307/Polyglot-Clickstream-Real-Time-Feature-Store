@@ -284,3 +284,79 @@ def test_redis_oom_halts_checkpoint_without_dlq_or_loss(mongo_and_redis):
         sink.handle_change(rec)
     cp_store.save_checkpoint.assert_not_called()
     dlq_repo.record_failure.assert_not_called()
+
+
+def test_hot_pipeline_checkpoints_once_and_replays_after_checkpoint_crash(mongo_and_redis):
+    from unittest.mock import Mock
+    db, r = mongo_and_redis
+    now = datetime.now(timezone.utc)
+    records = [ChangeEventRecord({'token': i}, None, {
+        'event_id': f'evt_pipeline_{i:04}', 'event_type': 'product_view',
+        'user_id': 'pipeline_user', 'session_id': 'pipeline_session',
+        'event_timestamp': now, 'ingested_at': now,
+        'payload': {'product_id': 'pipeline_product'},
+    }) for i in range(250)]
+    checkpoints = Mock()
+    checkpoints.save_checkpoint.side_effect = RuntimeError('checkpoint unavailable')
+    sink = HotRedisSink(db, r, checkpoints, DeadLetterRepository(db), get_logger('pipeline-crash'),
+                        key_prefix=TEST_PREFIX)
+    with pytest.raises(RuntimeError, match='checkpoint unavailable'):
+        sink.handle_batch(records)
+    assert r.zcard(TEST_PREFIX + 'feature:product:pipeline_product:views') == 250
+    assert r.hget(TEST_PREFIX + 'session:pipeline_session', 'event_count') == '250'
+    checkpoints.save_checkpoint.assert_called_once()
+    store = CheckpointStore(db)
+    resumed = HotRedisSink(db, r, store, DeadLetterRepository(db), get_logger('pipeline-resume'),
+                          key_prefix=TEST_PREFIX)
+    resumed.handle_batch(records)
+    assert r.hget(TEST_PREFIX + 'session:pipeline_session', 'event_count') == '250'
+    cp = db.cdc_checkpoints.find_one({'_id': 'cdc-hot-consumer'})
+    assert cp['resume_token'] == records[-1].resume_token
+    assert cp['events_processed'] == 250
+
+
+def test_hot_pipeline_poison_does_not_skip_good_events(mongo_and_redis):
+    db, r = mongo_and_redis
+    now = datetime.now(timezone.utc)
+    docs = [dict(event_id=f'evt_pipeline_poison_{i}', event_type='product_view', user_id='pipeline_user',
+                 session_id='poison_session', event_timestamp=now, payload={'product_id': 'p'})
+            for i in range(3)]
+    docs[1].update(event_type='add_to_cart', payload={'product_id': 'p', 'quantity': 0, 'unit_price': '1.00'})
+    records = [ChangeEventRecord({'token': i}, None, doc) for i, doc in enumerate(docs)]
+    sink = HotRedisSink(db, r, CheckpointStore(db), DeadLetterRepository(db), get_logger('pipeline-poison'),
+                        key_prefix=TEST_PREFIX)
+    sink.handle_batch(records)
+    assert r.zcard(TEST_PREFIX + 'feature:product:p:views') == 2
+    assert db.dead_letter_events.count_documents({}) == 1
+    assert db.cdc_checkpoints.find_one({'_id': 'cdc-hot-consumer'})['resume_token'] == records[-1].resume_token
+
+
+@pytest.mark.parametrize("failed_index", [0, 1])
+def test_hot_pipeline_oom_never_checkpoints_past_failed_record(failed_index):
+    from unittest.mock import MagicMock
+    client, store, dlq = MagicMock(), MagicMock(), MagicMock()
+    pipe = client.pipeline.return_value.__enter__.return_value
+    pipe.execute.return_value = [1] * failed_index + [ResponseError('OOM command not allowed')]
+    attempts = iter([0] * failed_index + [ResponseError('OOM command not allowed')])
+
+    def script(*args, **kwargs):
+        if 'client' not in kwargs:
+            result = next(attempts)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    client.register_script.return_value.side_effect = script
+    sink = HotRedisSink(MagicMock(), client, store, dlq, get_logger('pipeline-oom'), batch_checkpoint_size=1)
+    now = datetime.now(timezone.utc)
+    records = [ChangeEventRecord({'token': i}, None, dict(event_id=f'evt_pipeline_oom_{i}', event_type='product_view',
+        user_id='u', session_id='s', event_timestamp=now, payload={'product_id': 'p'})) for i in range(failed_index + 1)]
+    with pytest.raises(ResponseError, match='OOM'):
+        sink.handle_batch(records)
+    sink.flush()
+    if failed_index == 0:
+        store.save_checkpoint.assert_not_called()
+    else:
+        store.save_checkpoint.assert_called_once()
+        assert store.save_checkpoint.call_args.kwargs['resume_token'] == {'token': 0}
+    dlq.record_failure.assert_not_called()

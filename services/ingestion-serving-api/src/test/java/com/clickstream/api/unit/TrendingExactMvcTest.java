@@ -29,8 +29,14 @@ class TrendingExactMvcTest {
     private static final Instant WATERMARK = NOW.minusSeconds(300);
     private static final List<String> KEYS = List.of("streaming:v2:ready", "streaming:v2:events", "streaming:v2:cache");
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
-    private final AppProperties properties = new AppProperties();
+    private final AppProperties properties = exactEnabledProperties();
     private final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+
+    private static AppProperties exactEnabledProperties() {
+        AppProperties props = new AppProperties();
+        props.getStreaming().setExactEnabled(true);
+        return props;
+    }
     private final MockMvc mvc = MockMvcBuilders.standaloneSetup(
             new OnlineFeatureController(new OnlineFeatureService(redis, properties, clock)))
             .setMessageConverters(new MappingJackson2HttpMessageConverter(
@@ -91,6 +97,22 @@ class TrendingExactMvcTest {
         mvc.perform(get(ROUTE).param("precision", "exact").param("as_of", "yesterday"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error_code").value("VALIDATION_ERROR"));
+    }
+
+    @Test
+    void exactFailsClosedWhenStreamingExactModeIsDisabledWithoutTouchingRedis() throws Exception {
+        properties.getStreaming().setExactEnabled(false);
+        try {
+            mvc.perform(get(ROUTE).param("precision", "exact"))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.status").value(503))
+                    .andExpect(jsonPath("$.error_code").value("STORAGE_UNAVAILABLE"))
+                    .andExpect(jsonPath("$.message").value("Exact trending is unavailable"))
+                    .andExpect(jsonPath("$.path").value(ROUTE));
+            verifyNoInteractions(redis);
+        } finally {
+            properties.getStreaming().setExactEnabled(true);
+        }
     }
 
     @SuppressWarnings("unchecked")

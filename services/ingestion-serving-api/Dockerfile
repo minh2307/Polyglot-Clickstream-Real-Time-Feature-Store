@@ -21,5 +21,5 @@ COPY --from=builder /build/target/*.jar /app/app.jar
 USER appuser
 EXPOSE 8080
 
-ENV JAVA_OPTS="-Xms128m -Xmx384m -XX:+UseG1GC"
+ENV JAVA_OPTS="-Xms160m -Xmx384m -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:CICompilerCount=2 -XX:ActiveProcessorCount=2"
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

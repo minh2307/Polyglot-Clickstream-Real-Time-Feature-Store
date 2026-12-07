@@ -217,7 +217,11 @@ def _deduplicate_silver(df: DataFrame) -> DataFrame:
     )
 
 
-def normalize_silver(raw_df: DataFrame, late_threshold_ms: int, *provenance: str) -> DataFrame:
+def normalize_silver(raw_df: DataFrame, late_threshold_ms: int, *provenance: str, validated: bool = False) -> DataFrame:
+    # Iceberg staging has already validated and canonicalized every numeric value with its contract.
+    money = (lambda column: column.cast(DecimalType(18, 2))) if validated else _cast_money
+    integer = (lambda column: column.cast("int")) if validated else _cast_int
+    bigint = (lambda column: column.cast("bigint")) if validated else _cast_bigint
     p = F.col("doc.payload")
     ctx = F.col("doc.context")
     et = F.col("doc.event_type")
@@ -234,31 +238,31 @@ def normalize_silver(raw_df: DataFrame, late_threshold_ms: int, *provenance: str
         event_ts.alias("event_timestamp"),
         ingested_ts.alias("ingested_at"),
         F.to_date(F.col("ingest_date_str")).alias("ingest_date"),
-        (
+        ((F.unix_millis(ingested_ts) - F.unix_millis(event_ts)) if validated else (
             (F.unix_micros(ingested_ts) / F.lit(1000)).cast("bigint")
             - (F.unix_micros(event_ts) / F.lit(1000)).cast("bigint")
-        ).alias("ingestion_lag_ms"),
+        )).alias("ingestion_lag_ms"),
         F.lit(False).alias("is_late_event"),
         p.getField("product_id").alias("product_id"),
         p.getField("category").alias("category"),
         p.getField("brand").alias("brand"),
         p.getField("referrer_product_id").alias("referrer_product_id"),
-        _cast_money(p.getField("price")).alias("price"),
-        _cast_money(p.getField("unit_price")).alias("unit_price"),
-        _cast_int(p.getField("quantity")).alias("quantity"),
-        _cast_money(p.getField("cart_value")).alias("cart_value"),
-        _cast_money(p.getField("total_amount")).alias("total_amount"),
-        _cast_int(p.getField("item_count")).alias("item_count"),
+        money(p.getField("price")).alias("price"),
+        money(p.getField("unit_price")).alias("unit_price"),
+        integer(p.getField("quantity")).alias("quantity"),
+        money(p.getField("cart_value")).alias("cart_value"),
+        money(p.getField("total_amount")).alias("total_amount"),
+        integer(p.getField("item_count")).alias("item_count"),
         p.getField("currency").alias("currency"),
         p.getField("order_id").alias("order_id"),
         p.getField("payment_method").alias("payment_method"),
         F.nullif(F.trim(F.lower(p.getField("keyword"))), F.lit("")).alias("search_keyword"),
-        _cast_int(p.getField("result_count")).alias("result_count"),
+        integer(p.getField("result_count")).alias("result_count"),
         p.getField("sort_by").alias("sort_by"),
         F.when(p.getField("filters").isNotNull(), F.to_json(p.getField("filters"))).alias("filters_json"),
         F.when(normalized_items.isNotNull(), F.to_json(normalized_items)).alias("items_json"),
-        _cast_bigint(p.getField("idle_duration_sec")).alias("idle_duration_sec"),
-        _cast_int(p.getField("cart_cycle")).alias("cart_cycle"),
+        bigint(p.getField("idle_duration_sec")).alias("idle_duration_sec"),
+        integer(p.getField("cart_cycle")).alias("cart_cycle"),
         p.getField("abandon_reason").alias("abandon_reason"),
         ctx.getField("device").getField("type").alias("device_type"),
         ctx.getField("device").getField("os").alias("device_os"),

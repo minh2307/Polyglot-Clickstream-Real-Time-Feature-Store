@@ -72,3 +72,17 @@ def test_filter_payload_uses_the_api_json_object_contract():
     assert contract.validate(doc, AS_OF).document["payload"] == payload
     doc["payload"] = {"filters": {str(i): True for i in range(21)}}
     assert contract.validate(doc, AS_OF).reason == "INVALID_PAYLOAD"
+def test_staging_keeps_validated_doc_typed_and_decimal_hash_unchanged():
+    from decimal import Decimal
+    from io import StringIO
+    import json
+    from etl.lake_input import content_digest, stage_record
+    document = {"event_id": "evt_staged", "ingested_at": "2026-01-01T00:00:00Z",
+                "payload": {"price": Decimal("9999999999999999.99"), "filters": {"z": "last", "a": "first"}}}
+    stream = StringIO()
+    digest = stage_record(stream, document, "bronze/source.jsonl", 0, "a" * 64, "2026-01-01")
+    staged = json.loads(stream.getvalue())
+    assert staged["doc"]["payload"]["price"] == "9999999999999999.99"
+    assert list(staged["doc"]["payload"]["filters"]) == ["a", "z"]
+    assert "raw_json" not in staged
+    assert digest == staged["_content_sha256"] == content_digest(document)

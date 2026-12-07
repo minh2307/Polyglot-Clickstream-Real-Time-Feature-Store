@@ -12,6 +12,7 @@ public class AppProperties {
     private Ingestion ingestion = new Ingestion();
     private RedisProps redis = new RedisProps();
     private Abandon abandon = new Abandon();
+    private Streaming streaming = new Streaming();
 
     public Security getSecurity() {
         return security;
@@ -43,6 +44,14 @@ public class AppProperties {
 
     public void setAbandon(Abandon abandon) {
         this.abandon = abandon;
+    }
+
+    public Streaming getStreaming() {
+        return streaming;
+    }
+
+    public void setStreaming(Streaming streaming) {
+        this.streaming = streaming;
     }
 
     public static class Security {
@@ -189,6 +198,36 @@ public class AppProperties {
 
         public void setBatchSize(int batchSize) {
             this.batchSize = batchSize;
+        }
+    }
+
+    public static class Streaming {
+        private boolean exactEnabled = false;
+        private String redisHost = "";
+        private int redisPort = 6379;
+
+        public boolean isExactEnabled() {
+            return exactEnabled;
+        }
+
+        public void setExactEnabled(boolean exactEnabled) {
+            this.exactEnabled = exactEnabled;
+        }
+
+        public String getRedisHost() {
+            return redisHost;
+        }
+
+        public void setRedisHost(String redisHost) {
+            this.redisHost = redisHost == null ? "" : redisHost;
+        }
+
+        public int getRedisPort() {
+            return redisPort;
+        }
+
+        public void setRedisPort(int redisPort) {
+            this.redisPort = redisPort;
         }
     }
 }

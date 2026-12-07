@@ -153,6 +153,42 @@ class HotRedisSink:
         if self._uncommitted_count > 0:
             self.flush()
 
+    def handle_batch(self, records: list[ChangeEventRecord]) -> None:
+        if not records:
+            return
+        try:
+            payloads = [json.dumps(self._build_lua_payload(record.full_document), ensure_ascii=False,
+                                   separators=(",", ":")) for record in records]
+        except Exception:
+            # Keep the existing poison-event/DLQ path and ordered checkpoint boundary.
+            for record in records:
+                self.handle_change(record)
+            self.flush()
+            return
+        try:
+            with self._redis.pipeline(transaction=False) as pipe:
+                for record, payload in zip(records, payloads):
+                    self._script(keys=[f"{self._key_prefix}processed:hot:{record.full_document['event_id']}"],
+                                 args=[payload], client=pipe)
+                results = pipe.execute(raise_on_error=False)
+            if len(results) != len(records):
+                raise RuntimeError("Redis pipeline returned an incomplete batch")
+            if any(isinstance(result, RedisError) for result in results):
+                raise next(result for result in results if isinstance(result, RedisError))
+        except RedisError:
+            # A partial pipeline is replayable: Lua dedup keeps acknowledged events idempotent.
+            for record in records:
+                self.handle_change(record)
+            self.flush()
+            return
+        self._last_record = records[-1]
+        self._uncommitted_count += len(records)
+        for record, result in zip(records, results):
+            if result == 2:
+                log_event(self._logger, logging.INFO, "Skipped 1h online window for late-arriving event",
+                          consumer=self._consumer_name, trace_id=event_trace(record.full_document))
+        self.flush()
+
     def flush(self) -> None:
         if not self._commit_checkpoints:
             self._uncommitted_count = 0

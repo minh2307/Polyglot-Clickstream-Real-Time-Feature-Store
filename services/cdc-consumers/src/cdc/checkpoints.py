@@ -2,7 +2,6 @@
 
 from datetime import datetime, timezone
 from typing import Any, Optional
-from pymongo import ReturnDocument
 from pymongo.database import Database
 from .serialization import bson_to_json_safe
 
@@ -30,7 +29,7 @@ class CheckpointStore:
     ) -> None:
         now = datetime.now(timezone.utc)
         archive = {"archive_batch_seq": archive_batch_seq} if archive_batch_seq is not None else {}
-        self._col.find_one_and_update(
+        self._col.update_one(
             {"_id": consumer_name},
             {
                 "$set": {
@@ -43,7 +42,6 @@ class CheckpointStore:
                 "$inc": {"events_processed": events_delta},
             },
             upsert=True,
-            return_document=ReturnDocument.AFTER,
         )
 
 

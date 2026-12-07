@@ -149,17 +149,20 @@ def archive_batches(config, index: Path | None) -> list[ArchiveBatch]:
     return batches
 
 
-def stage_record(stream, document, source, offset, raw_sha, ingest_date) -> str:
-    doc_json = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_finite_decimal)
+def content_digest(document) -> str:
     # Operational provenance may differ between deliveries of the same business event.
     business = {key: value for key, value in document.items() if key != "trace_id"}
-    content_sha = sha256(json.dumps(business, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-                                    default=_finite_decimal).encode()).hexdigest()
+    return sha256(json.dumps(business, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                             default=_finite_decimal).encode()).hexdigest()
+
+
+def stage_record(stream, document, source, offset, raw_sha, ingest_date) -> str:
+    content_sha = content_digest(document)
     stream.write(json.dumps({
-        "raw_json": doc_json, "ingest_date_str": ingest_date,
+        "doc": document, "ingest_date_str": ingest_date,
         "_source_uri": source, "_source_offset": offset, "_raw_sha256": raw_sha,
         "_content_sha256": content_sha, "_ingest_version": document["ingested_at"],
-    }, ensure_ascii=False) + "\n")
+    }, ensure_ascii=False, sort_keys=True, default=_finite_decimal) + "\n")
     return content_sha
 
 
@@ -167,7 +170,8 @@ def stage_bronze(config, root, index, contract: Contract, as_of, previous, stagi
     report = {"contract_version": contract.version, "as_of": as_of.isoformat(), "raw_rows": 0,
               "quarantined_rows": 0, "input_files": 0,
               "verified_bronze_rows": 0, "verified_quarantined_rows": 0, "missing": dict.fromkeys(contract.null_fields, 0),
-              "legacy": {"schema_version": 0, "source": 0}, "reasons": {}, "status": "FAILED"}
+              "legacy": {"schema_version": 0, "source": 0}, "reasons": {}, "duplicate_event_ids": 0,
+              "status": "FAILED"}
     checkpoint = dict(previous)
     try:
         batches = archive_batches(config, index)
@@ -176,6 +180,7 @@ def stage_bronze(config, root, index, contract: Contract, as_of, previous, stagi
             raise InputError("A published Bronze batch is missing or its watermark changed")
         with staging.open("w", encoding="utf-8") as stream, quarantine(root) as db:
             db.execute("CREATE TEMP TABLE batch_quarantine (quarantine_id TEXT PRIMARY KEY)")
+            db.execute("CREATE TEMP TABLE source_ids (event_id TEXT PRIMARY KEY)")
             for batch in batches:
                 if batch.source in previous or (config.ingest_date and config.ingest_date != batch.date):
                     continue
@@ -202,6 +207,8 @@ def stage_bronze(config, root, index, contract: Contract, as_of, previous, stagi
                             report["quarantined_rows"] += 1
                             report["reasons"][result.reason] = report["reasons"].get(result.reason, 0) + 1
                         else:
+                            inserted = db.execute("INSERT OR IGNORE INTO source_ids VALUES (?)", (result.document["event_id"],))
+                            report["duplicate_event_ids"] += int(inserted.rowcount == 0)
                             stage_record(stream, result.document, batch.source, offset, sha256(raw).hexdigest(), batch.date)
                             for key in result.legacy:
                                 report["legacy"][key] += 1

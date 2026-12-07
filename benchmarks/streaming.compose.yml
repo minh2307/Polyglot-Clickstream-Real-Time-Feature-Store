@@ -2,6 +2,7 @@
 services:
   ingestion-serving-api:
     environment:
+      APP_STREAMING_EXACT_ENABLED: "true"
       APP_STREAMING_REDIS_HOST: streaming-redis
   redpanda:
     extends: {file: ../docker-compose.yml, service: redpanda}

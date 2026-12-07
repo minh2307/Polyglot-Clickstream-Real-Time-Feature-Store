@@ -51,8 +51,8 @@ class EtlConfig:
         return cls(
             lake_dir=Path(lake_raw),
             spark_master=os.getenv("SPARK_MASTER", "local[4]"),
-            driver_memory=os.getenv("SPARK_DRIVER_MEMORY", "1280m"),
-            shuffle_partitions=int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "8")),
+            driver_memory=os.getenv("SPARK_DRIVER_MEMORY", "768m"),
+            shuffle_partitions=int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "2")),
             late_threshold_ms=int(os.getenv("LATE_EVENT_THRESHOLD_MS", "300000")),
             ingest_date=ingest_date or (os.getenv("INGEST_DATE") or None),
             target_date=target_date or (os.getenv("TARGET_DATE") or None),

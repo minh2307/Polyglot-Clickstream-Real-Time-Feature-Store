@@ -52,3 +52,9 @@ benchmarks/raw/
 .bench_tmp/
 .codex/
 .playwright-mcp/
+
+# Opt-in Bronze watcher runtime state
+data/state/
+
+# Generated local code graph
+graphify-out/

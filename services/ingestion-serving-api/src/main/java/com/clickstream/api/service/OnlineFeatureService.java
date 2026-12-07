@@ -112,6 +112,9 @@ public class OnlineFeatureService {
         } catch (DateTimeParseException | ArithmeticException ex) {
             throw new EventValidationException("VALIDATION_ERROR", "as_of must be a valid ISO-8601 instant");
         }
+        if (!properties.getStreaming().isExactEnabled()) {
+            throw new StorageUnavailableException("Exact trending is unavailable", null);
+        }
         String fractional = explicit != null && explicit.getNano() % 1_000_000 != 0 ? "1" : "0";
         String prefix = properties.getRedis().getKeyPrefix() + "streaming:v2:";
         List<?> raw;

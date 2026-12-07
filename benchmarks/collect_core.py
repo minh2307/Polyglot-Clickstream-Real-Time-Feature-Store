@@ -2,9 +2,13 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+import http.client
+from itertools import chain
 import json
 import math
 import os
@@ -19,6 +23,7 @@ import tempfile
 import threading
 import time
 from urllib.error import URLError
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
@@ -124,6 +129,28 @@ def canonical_bronze(records, anchor):
     return [dict({key: event[key] for key in fields if key in event}, ingested_at=anchor) for event in records]
 
 
+def lake_history_batches(events, anchor):
+    # Reconstruct the same seed independently of k6 route order (streaming can repeat batch100).
+    seed = {event["event_id"]: event for event in events}
+    ordered = [seed[key] for key in sorted(seed)]
+    batches = []
+    for days in (8, 6, 4, 2):
+        delta = timedelta(days=days)
+        as_of = (datetime.fromisoformat(anchor) - delta).isoformat().replace("+00:00", "Z")
+        batch = canonical_bronze(deepcopy(ordered), as_of)
+        prefix = f"h{days:02}_"
+        for event in batch:
+            event["event_id"] = "evt_" + prefix + event["event_id"].removeprefix("evt_")
+            for key in ("session_id", "user_id"):
+                event[key] = prefix + event[key]
+            if "order_id" in event["payload"]:
+                event["payload"]["order_id"] = prefix + event["payload"]["order_id"]
+            event["event_timestamp"] = (datetime.fromisoformat(event["event_timestamp"]) - delta
+                                        ).isoformat().replace("+00:00", "Z")
+        batches.append({"as_of": as_of, "events": batch})
+    return batches
+
+
 def fixture(directory, smoke, phase=7, streaming_suite=False):
     corpus, metadata = directory / "events.jsonl", directory / "events.manifest.json"
     manifest = json.loads(metadata.read_bytes())
@@ -181,6 +208,10 @@ def fixture(directory, smoke, phase=7, streaming_suite=False):
     }
     if phase >= 8:
         plan["lake_replay"] = lake_replay_fixture(anchor)
+        plan["lake_warm_batches"] = 4
+        history = lake_history_batches(valid, anchor)
+        plan['lake_history_batches'] = [dict(as_of=batch['as_of'], event_count=len(batch['events']),
+                                            sha256=digest(batch['events'])) for batch in history]
     workload = {key: manifest[key] for key in ("seed", "events", "dirty_rate", "late_rate", "base_time", "dataset_sha256")}
     sys.path.insert(0, str(ROOT / "tools/simulator/src"))
     from simulator.generator import CATALOG, SEARCH_TERMS
@@ -191,6 +222,8 @@ def fixture(directory, smoke, phase=7, streaming_suite=False):
         catalog_sha256=digest([{**item, "price": str(item["price"])} for item in CATALOG]),
         mixed_vus=8, batch_vus=2, batch_size=50, warmup_seconds=2, request_timeout_ms=5000,
     )
+    if phase >= 8:
+        workload['initial_state_sha256'] = digest({'online': warm, 'lake_history': plan['lake_history_batches']})
     if streaming_suite:
         plan["products"] = sorted({item["product_id"] for item in CATALOG} | set(products))
         plan["mixed"].extend(batch100)
@@ -231,6 +264,23 @@ def verify_paired_lake(directories):
     require(reports[0] == reports[1], "Parquet/Iceberg cutover differs in funnel, revenue or OLAP")
 
 
+def write_warm_batch(partition, rows, batch, batches):
+    start, end = len(rows) * batch // batches, len(rows) * (batch + 1) // batches
+    name = "warm.jsonl" if batches == 1 else f"warm-{batch:03d}.jsonl"
+    (partition / name).write_bytes(b"".join(map(encoded, rows[start:end])))
+
+
+def incremental_silver_count(incremental, initial, warm, *, iceberg):
+    # Iceberg reports the whole table, while frozen V1 reports only rewritten date partitions.
+    if iceberg:
+        previous = initial["valid_rows_deduped"]
+    else:
+        written = set(incremental["written_event_dates"])
+        previous = sum(datetime.fromisoformat(event["event_timestamp"]).astimezone(timezone.utc).date().isoformat()
+                       in written for event in warm)
+    return incremental["valid_rows_deduped"] - previous
+
+
 def memory_bytes(display):
     value, unit = re.fullmatch(r"([0-9.]+)\s*([A-Za-z]+)", display.split("/")[0].strip()).groups()
     return round(Decimal(value) * TOKENS[unit])
@@ -251,6 +301,52 @@ def wait_for(callback, seconds, label):
             return result
         time.sleep(.25)
     raise RuntimeError(f"Timed out waiting for {label}")
+
+
+def host_io():
+    pressure = Path('/proc/pressure/io').read_text().splitlines()[0]
+    total = int(re.search(r'total=(\d+)', pressure)[1])
+    blocked = int(re.search(r'(?m)^procs_blocked (\d+)', Path('/proc/stat').read_text())[1])
+    return total, blocked
+
+
+def wait_for_quiet_io(seconds=60, quiet_seconds=3):
+    """Require consecutive low-stall seconds; never discard a timed latency sample."""
+    previous, _ = host_io()
+    quiet, samples = 0, []
+    for _ in range(seconds):
+        time.sleep(1)
+        current, blocked = host_io()
+        stalled_us = current - previous
+        quiet = quiet + 1 if 0 <= stalled_us <= 5000 and blocked == 0 else 0
+        samples.append(dict(at=now(), io_stall_us=stalled_us, blocked=blocked, quiet_seconds=quiet))
+        if quiet >= quiet_seconds:
+            return samples
+        previous = current
+    raise RuntimeError('Timed out waiting for host I/O to settle')
+
+
+def wait_for_quiet_jvm(read_metrics, seconds=60, quiet_seconds=3):
+    def counters():
+        metrics = read_metrics().decode()
+        values = [float(re.search(r'(?m)^' + name + r'(?:\{[^\n]*\})? ([0-9.E+]+)$', metrics)[1])
+                  for name in ('jvm_compilation_time_ms_total', 'process_cpu_time_ns_total')]
+        return (*values, time.monotonic())
+
+    compilation, cpu, stamp = counters()
+    quiet, samples = 0, []
+    for _ in range(seconds):
+        time.sleep(1)
+        next_compilation, next_cpu, next_stamp = counters()
+        elapsed = next_stamp - stamp
+        compile_ms = next_compilation - compilation
+        cpu_cores = (next_cpu - cpu) / 1e9 / elapsed
+        quiet = quiet + 1 if 0 <= compile_ms <= 20 and 0 <= cpu_cores <= .25 else 0
+        samples.append(dict(at=now(), compilation_ms=compile_ms, cpu_cores=cpu_cores, quiet_seconds=quiet))
+        if quiet >= quiet_seconds:
+            return samples
+        compilation, cpu, stamp = next_compilation, next_cpu, next_stamp
+    raise RuntimeError('Timed out waiting for JVM compilation/CPU to settle')
 
 
 def metrics_from_k6(raw, deliveries, wall, artifact):
@@ -289,7 +385,7 @@ class Collection:
         self.jar = source / "services/ingestion-serving-api/target/benchmark.jar"
         self.env = dict(os.environ, BENCH_SOURCE=str(source), BENCH_LAKE=str(self.lake), BENCH_DB=self.db,
                         BENCH_JAR=str(self.jar), BENCH_JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC" if release == "v1"
-                        else "-Xms128m -Xmx384m -XX:+UseG1GC",
+                        else "-Xms160m -Xmx384m -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:CICompilerCount=2 -XX:ActiveProcessorCount=2",
                         BENCH_LAKE_OWNER=f"{os.getuid()}:{os.getgid()}",
                         BENCH_API_IMAGE=images["api"], BENCH_CDC_IMAGE=images["cdc"],
                         BENCH_MONGO_IMAGE=images["mongodb"], BENCH_REDIS_IMAGE=images["redis"])
@@ -320,6 +416,80 @@ class Collection:
         with urlopen(req, timeout=5) as resp:
             require(resp.status == status, f"Unexpected HTTP {resp.status} for {path}")
             return resp.read()
+
+    def steady_state(self, expected, profile):
+        samples = []
+
+        def drained():
+            cold = self.bronze_records().keys()
+            hot = self.hot_times(expected).keys()
+            backlog = dict(cold=len(expected - cold), hot=len(expected - hot))
+            samples.append(dict(at=now(), backlog=backlog))
+            return not any(backlog.values())
+
+        wait_for(drained, 55, 'zero Hot/Cold CDC backlog before ' + profile)
+        io = wait_for_quiet_io()
+        jvm = wait_for_quiet_jvm(lambda: self.http('/actuator/prometheus'))
+        write(self.evidence / f'steady-state-{profile}.json',
+              dict(ready_at=now(), backlog=samples[-1]['backlog'], drain_samples=samples, io_samples=io, jvm_samples=jvm))
+
+    def warmup_http_burst(self, plan, *, workers=8, rounds_per_worker=64, batch_workers=2, batch_rounds=8):
+        """Pre-warm JVM C2 JIT, Tomcat virtual threads, and Mongo/Redis pools via persistent keep-alive."""
+        warmup_started = now()
+        parsed = urlparse(self.api)
+        host, port = parsed.hostname, parsed.port or 80
+        anchor = plan["anchor"]
+        users = plan["users"]
+        products = plan["products"]
+        warm_events = plan["warm"]
+        warm_payloads = [encoded(event) for event in warm_events]
+        batch_payload = encoded({"events": warm_events[:min(50, len(warm_events))]})
+        trending_path = "/api/v1/trending/products?limit=10" + ("&precision=exact" if self.exact else "")
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+
+        def run_mixed(worker_id):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                for step in range(rounds_per_worker):
+                    idx = worker_id * rounds_per_worker + step
+                    conn.request("POST", "/api/v1/events", body=warm_payloads[idx % len(warm_payloads)], headers=headers)
+                    resp = conn.getresponse()
+                    resp.read()
+                    require(resp.status == 200, f"Unexpected HTTP {resp.status} during single-ingest warmup")
+                    for path in (
+                        trending_path,
+                        f"/api/v1/features/users/{quote(users[idx % len(users)], safe='')}?as_of={anchor}",
+                        f"/api/v1/features/products/{quote(products[idx % len(products)], safe='')}?as_of={anchor}",
+                    ):
+                        conn.request("GET", path, headers={"Connection": "keep-alive"})
+                        get_resp = conn.getresponse()
+                        get_resp.read()
+                        require(get_resp.status == 200, f"Unexpected HTTP {get_resp.status} during GET warmup {path}")
+            finally:
+                conn.close()
+
+        def run_batch(_worker_id):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                for _ in range(batch_rounds):
+                    conn.request("POST", "/api/v1/events/batch", body=batch_payload, headers=headers)
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read())
+                    require(resp.status == 202 and body.get("accepted_count") == 0,
+                            f"Unexpected batch warmup response {resp.status}")
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=workers + batch_workers) as pool:
+            futures = [pool.submit(run_mixed, w) for w in range(workers)]
+            futures.extend(pool.submit(run_batch, b) for b in range(batch_workers))
+            for future in futures:
+                future.result()
+        return dict(
+            started_at=warmup_started, finished_at=now(), workers=workers,
+            requests_per_online_route=workers * rounds_per_worker,
+            batch_requests=batch_workers * batch_rounds,
+            persistent_connections=True, measured=False)
 
     def sample(self, containers):
         deadline = time.monotonic()
@@ -352,7 +522,7 @@ class Collection:
                 "-v", f"{directory}:/out", "-e", f"PROFILE={profile}",
                 "-e", f"EXACT_TRENDING={int(bool(self.exact))}", self.images["k6"],
                 "run", "--quiet", "--log-format", "raw", "--console-output", "/out/requests.jsonl",
-                "--summary-trend-stats", "med,p(95),p(99)", "--summary-export", "/out/summary.json", "/scripts/core.js")
+                "--summary-trend-stats", "med,p(95),p(99),max", "--summary-export", "/out/summary.json", "/scripts/core.js")
         start = time.monotonic()
         result = shell(*args, timeout=105, ok=tuple(range(256)))
         wall = time.monotonic() - start
@@ -408,8 +578,9 @@ class Collection:
         image = self.images[kind]
         cpu, ram = LIMITS[kind]
         lake = str(self.lake) + ":/data/lake" + ("" if spark else ":ro")
-        options = ("-e", "SPARK_DRIVER_MEMORY=1280m", "-e", "SPARK_MASTER=local[4]",
-                   "-e", "SPARK_SHUFFLE_PARTITIONS=8") if spark else ("-e", "DUCKDB_MEMORY_LIMIT=768MB",
+        options = ("-e", f"SPARK_DRIVER_MEMORY={'768m' if self.release == 'v2' else '1280m'}",
+                   "-e", "SPARK_MASTER=local[4]",
+                   "-e", f"SPARK_SHUFFLE_PARTITIONS={'2' if self.release == 'v2' else '8'}") if spark else ("-e", "DUCKDB_MEMORY_LIMIT=768MB",
                                                                      "-e", "DUCKDB_THREADS=4")
         if self.iceberg:
             args = ("--storage", "iceberg", *args)
@@ -539,7 +710,13 @@ class Collection:
             self.http("/api/v1/trending/products" + ("?precision=exact" if self.exact else ""))
             self.http(f"/api/v1/features/users/{plan['users'][0]}?as_of={anchor}")
             self.http(f"/api/v1/features/products/{plan['products'][0]}?as_of={anchor}")
+        self.steady_state(warm_ids, "before-warmup")
+        warmup_report = self.warmup_http_burst(plan)
+        write(self.evidence / 'http-warmup.json', warmup_report)
+        wait_for(lambda: len(self.bronze_records()) == len(warm_ids)
+                 and warm_ids <= self.hot_times(warm_ids).keys(), 15, "pre-measurement CDC settle")
         time.sleep(plan["warmup_seconds"])
+        self.steady_state(warm_ids, "mixed")
         (self.evidence / "prometheus-before.txt").write_bytes(self.http("/actuator/prometheus"))
         roles = (*ROLES, *streaming.ROLE_LIMITS) if self.exact else ROLES
         containers = {role: self.call("ps", "-q", role) for role in roles}
@@ -547,6 +724,8 @@ class Collection:
         monitor.start()
         try:
             mixed, mixed_ids = self.k6(plan, f"streaming-{self.tier}" if self.tier else "mixed")
+            if not self.tier:
+                self.steady_state(warm_ids | mixed_ids, "slo")
             batch, batch_ids = self.k6(plan, "slo") if not self.tier else (None, set())
         finally:
             self.stop_sampling.set()
@@ -598,10 +777,27 @@ class Collection:
             # Keep live CDC timestamps in raw evidence and use a shared anchor for paired lake inputs.
             warm_batch = canonical_bronze(warm_batch, anchor)
             clean = canonical_bronze(clean, anchor)
-        (warm_part / "warm.jsonl").write_bytes(b"".join(map(encoded, warm_batch)))
-        if self.iceberg:
-            write(self.lake / "bronze-index.json", bronze_index(self.lake))
-        initial, _ = self.etl("spark", "--step", "all", "--as-of", anchor)
+        warm_batches = plan.get("lake_warm_batches", 1)
+        history_seed = [*plan['warm'], *plan['mixed'],
+                        *(event for batch in plan['batch100'] for event in batch),
+                        *(event for batch in plan['batch'] for event in batch)]
+        history_batches = (lake_history_batches(history_seed, anchor)
+                           if plan.get('lake_history_batches') else [])
+        for declared, history in zip(plan.get('lake_history_batches', []), history_batches, strict=True):
+            require(declared == dict(as_of=history['as_of'], event_count=len(history['events']),
+                                     sha256=digest(history['events'])), 'Historical lake fixture differs from its plan')
+            day = history['as_of'][:10]
+            partition = archive / f'ingest_date={day}'
+            partition.mkdir()
+            write_warm_batch(partition, history['events'], 0, 1)
+            if self.iceberg:
+                write(self.lake / 'bronze-index.json', bronze_index(self.lake))
+            self.etl('spark', '--step', 'all', '--as-of', history['as_of'], '--ingest-date', day)
+        for warm_index in range(warm_batches):
+            write_warm_batch(warm_part, warm_batch, warm_index, warm_batches)
+            if self.iceberg:
+                write(self.lake / "bronze-index.json", bronze_index(self.lake))
+            initial, _ = self.etl("spark", "--step", "all", "--as-of", anchor)
         self.artifact(write(self.evidence / "spark-initial.json", initial))
         # Iceberg checkpoints an immutable archive. Preserve warm Bronze on both Phase 8 sides
         # and select the increment below with a distinct, matched ingest partition.
@@ -623,12 +819,16 @@ class Collection:
         if self.iceberg:
             shutil.copyfile(self.lake / "iceberg/dq-report.json", self.evidence / "dq-report.json")
             compaction, _ = self.etl("spark", "compact")
+            require(compaction["rewritten_data_files"] >= 4,
+                    "Phase 8 fixture did not create an eligible fragmented partition")
             summary["compaction"] = compaction
         files = [p for p in self.lake.rglob("*") if p.is_file()]
         active = [p.stat().st_size for layer in ("silver", "gold") for p in (self.lake / layer).rglob("*.parquet")]
         b2s, s2g = summary["bronze_to_silver"], summary["silver_to_gold"]
         spark = {key: b2s[key] for key in ("input_files", "raw_rows", "quarantined_rows")}
-        spark["valid_rows_deduped"] = b2s["valid_rows_deduped"] - initial["bronze_to_silver"]["valid_rows_deduped"]
+        warm_rows = chain(warm_batch, *(batch["events"] for batch in history_batches))
+        spark["valid_rows_deduped"] = incremental_silver_count(
+            b2s, initial["bronze_to_silver"], warm_rows, iceberg=self.iceberg)
         require(spark["valid_rows_deduped"] == len(clean) and b2s["quarantined_rows"] == len(dirty) + len(labeled),
                 f"Spark counts do not reconcile: valid {spark['valid_rows_deduped']}/{len(clean)}, "
                 f"quarantined {b2s['quarantined_rows']}/{len(dirty) + len(labeled)}")
@@ -923,6 +1123,7 @@ def main(argv=None):
                                             commit_sha=refs[release],
                                             release_image_digests={key: images[key] for key in image_names},
                                             suites=[dict(name="core", workload=workload, environment=env, runs=[])])
+                write(rawdir / f"{release}-collection.json", results[release])
             for tier in ((50, 100) if streaming_suite else (0,)):
                 suites = {}
                 for release in releases:
@@ -954,6 +1155,8 @@ def main(argv=None):
                                                 False, args.phase, args.model_dir, tier)
                         try:
                             run = collectors.run(index, plan, dirty, provenance[release])
+                            write(evidence / "run.json", run)
+                            validate(run, "Run", f"{release}/{index}", directory, True)
                         finally:
                             collectors.close()
                         if args.phase == 10 and release == "v2":
@@ -966,7 +1169,10 @@ def main(argv=None):
                                       "post_recovery_parity_discrepancies", "duplicate_side_effects")
                             run["chaos"] = {key: report[key] for key in fields}
                             run["chaos"]["report"] = collectors.artifact(write(evidence / "chaos.json", report))
+                        write(evidence / "run.json", run)
+                        validate(run, "Run", f"{release}/{index}", directory, True)
                         suites[release]["runs"].append(run)
+                        write(rawdir / f"{release}-collection.json", results[release])
                     if args.phase >= 8 and len(releases) == 2:
                         verify_paired_lake([rawdir / (f"{release}-{tier}-{index}" if tier else f"{release}-{index}")
                                             for release in releases])

@@ -51,14 +51,18 @@ class ChangeStreamRunner:
         checkpoint_store: CheckpointStore,
         sink: ChangeSink,
         logger: logging.Logger,
-        await_timeout_ms: int = 1000,
+        await_timeout_ms: int = 100,
+        batch_size: int = 250,
     ) -> None:
+        if batch_size < 1:
+            raise ValueError("Change Stream batch size must be positive")
         self._db = db
         self._consumer_name = consumer_name
         self._checkpoint_store = checkpoint_store
         self._sink = sink
         self._logger = logger
         self._await_timeout_ms = await_timeout_ms
+        self._batch_size = batch_size
 
     def run(
         self,
@@ -72,6 +76,7 @@ class ChangeStreamRunner:
         watch_kwargs: dict[str, Any] = {
             "full_document": "updateLookup",
             "max_await_time_ms": self._await_timeout_ms,
+            "batch_size": self._batch_size,
         }
         if resume_token is not None:
             watch_kwargs["resume_after"] = resume_token
@@ -104,26 +109,33 @@ class ChangeStreamRunner:
                     if max_events is not None and processed >= max_events:
                         break
 
-                    change = stream.try_next()
-                    if change is None:
-                        self._sink.maybe_flush()
-                        if idle_exit_sec is not None and (time.monotonic() - last_activity_mono) >= idle_exit_sec:
+                    records = []
+                    limit = min(self._batch_size, max_events - processed) if max_events is not None else self._batch_size
+                    # Bound accumulation even when a busy stream never returns an empty poll.
+                    deadline = time.monotonic() + 0.025
+                    if max_runtime_sec is not None:
+                        deadline = min(deadline, start_mono + max_runtime_sec)
+                    while len(records) < limit and (stop_check is None or not stop_check()):
+                        change = stream.try_next()
+                        if change is None:
                             break
-                        continue
-
-                    full_doc = change.get("fullDocument")
-                    if full_doc is None:
-                        continue
-
-                    record = ChangeEventRecord(
-                        resume_token=change["_id"],
-                        cluster_time=change.get("clusterTime"),
-                        full_document=full_doc,
-                    )
-                    self._sink.handle_change(record)
-                    processed += 1
-                    last_activity_mono = time.monotonic()
+                        full_doc = change.get("fullDocument")
+                        if full_doc is not None:
+                            records.append(ChangeEventRecord(change["_id"], change.get("clusterTime"), full_doc))
+                        if time.monotonic() >= deadline:
+                            break
+                    if records:
+                        handle_batch = getattr(self._sink, "handle_batch", None)
+                        if handle_batch is not None:
+                            handle_batch(records)
+                        else:
+                            for record in records:
+                                self._sink.handle_change(record)
+                        processed += len(records)
+                        last_activity_mono = time.monotonic()
                     self._sink.maybe_flush()
+                    if idle_exit_sec is not None and (time.monotonic() - last_activity_mono) >= idle_exit_sec:
+                        break
         except OperationFailure as exc:
             if is_history_lost_error(exc):
                 log_event(

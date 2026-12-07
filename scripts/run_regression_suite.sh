@@ -70,7 +70,7 @@ if [[ "$GROUP" == all || "$GROUP" == online ]]; then
     -v "$(pwd)/services/cdc-consumers:/app" -w /app \
     -e MONGO_URI="mongodb://mongodb:27017/clickstream_test_db?replicaSet=rs0" \
     -e REDIS_HOST=redis -e REDIS_PORT=6379 \
-    --entrypoint pytest polyglot-cdc-consumers:latest -v /app/tests/
+    --entrypoint pytest polyglot-cdc-consumers:latest -v -o cache_dir=/tmp/pytest_cache /app/tests/
 
   "${compose[@]}" down --volumes --remove-orphans
 fi
@@ -83,26 +83,26 @@ if [[ "$GROUP" == all || "$GROUP" == lake ]]; then
       --user "$(id -u):$(id -g)" -e PHASE8_FIXTURE_LAKE=/data/lake \
       --tmpfs /tmp:rw,exec,size=384m \
       -v "$PHASE8_FIXTURE:/data/lake" -v "$(pwd)/pipelines/spark-etl:/app:ro" \
-      polyglot-spark-etl:latest -v -p no:cacheprovider "tests/${suite##*/}"
+      polyglot-spark-etl:latest -v -o cache_dir=/tmp/pytest_cache "tests/${suite##*/}"
   done
 
   echo "=== [4/5] DuckDB Analytics & Parity (3+ tests) ==="
   docker run --rm --entrypoint pytest -m 512m \
     -v "$(pwd)/analytics/duckdb:/app" -w /app \
-    polyglot-duckdb-analytics:latest -v tests/
+    polyglot-duckdb-analytics:latest -v -o cache_dir=/tmp/pytest_cache tests/
 
   echo "=== Phase 8 Spark/DuckDB offline snapshot parity ==="
   docker run --rm --pull never --network none --entrypoint pytest -m 1024m --cpus 2.0 \
     --user "$(id -u):$(id -g)" -v "$PHASE8_FIXTURE:/data/lake:ro" \
     -v "$(pwd)/analytics/duckdb:/app:ro" \
-    polyglot-duckdb-analytics:latest -v -p no:cacheprovider tests/phase8_snapshots.py
+    polyglot-duckdb-analytics:latest -v -o cache_dir=/tmp/pytest_cache tests/phase8_snapshots.py
 fi
 
 if [[ "$GROUP" == all || "$GROUP" == ml ]]; then
   echo "=== [5/5] Simulator (1+ tests) ==="
   docker run --rm --entrypoint pytest -m 256m \
     -v "$(pwd)/tools/simulator:/app" -w /app \
-    polyglot-simulator:latest -v tests/
+    polyglot-simulator:latest -v -o cache_dir=/tmp/pytest_cache tests/
 
   echo "=== Phase 9 offline training, scoring and search recovery ==="
   "${compose[@]}" up -d --pull never --wait redis
@@ -110,7 +110,7 @@ if [[ "$GROUP" == all || "$GROUP" == ml ]]; then
     polyglot-ml-inference:latest -c 'import importlib.util; assert importlib.util.find_spec("lightgbm") is None'
   docker run --rm --pull never --network "$NET_NAME" --entrypoint pytest -m 512m --cpus 2.0 \
     -v "$(pwd)/services/ml-inference/src:/app/src:ro" -v "$(pwd)/services/ml-inference/tests:/app/tests:ro" \
-    -e SEARCH_REDIS_URL=redis://redis:6379/9 polyglot-ml-training:latest -v -p no:cacheprovider tests/
+    -e SEARCH_REDIS_URL=redis://redis:6379/9 polyglot-ml-training:latest -v -o cache_dir=/tmp/pytest_cache tests/
 fi
 
 if [[ "$GROUP" == all || "$GROUP" == online ]]; then
