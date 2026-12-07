@@ -1,10 +1,12 @@
-# Polyglot Clickstream & Real-Time Feature Store — v2.0.0
+# Polyglot Clickstream & Real-Time Feature Store — v2.0.1
+
+[![Release v2.0.1](https://img.shields.io/badge/release-v2.0.1-blue)](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/releases/tag/v2.0.1)
 
 Two-speed clickstream processing: millisecond online features and ONNX scoring alongside an ACID Apache Iceberg lakehouse.<br>
 Java 21, MongoDB CDC and Redis Lua serve features; PySpark and DuckDB build reproducible point-in-time training datasets.<br>
 Verified endpoint p95 medians: **2.59–5.84 ms** for the API and **8.50 ms** for ONNX inference.
 
-**v2.0.0 — READY FOR RELEASE** · Phase **7–10 PASS** · **208/208** regression tests · **61/61** harness tests · **48/48** SHA-256 artifacts. Phase **11 DEFERRED** (optional streaming). See the [release audit](docs/RELEASE-V2.0.0.md).
+**v2.0.1 — RELEASED** · [Release CI: **221/221 tests PASS**](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47850333376) · Phase **7–10 PASS** · **48/48** SHA-256 artifacts. Phase **11 load performance DEFERRED** (optional streaming). See the [published release](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/releases/tag/v2.0.1) and [v2.0.1 release notes](docs/RELEASE-V2.0.1.md) for historical local test counts and validation boundaries.
 
 ## Architecture
 
@@ -46,7 +48,7 @@ Cohort **`dd7374ab0d`**: medians of three complete alternating V1/V2 pairs, usin
 | ONNX inference p95 | N/A | **8.50 ms** | PASS (<20 ms) |
 | Redis chaos MTTR | N/A | **6.04 s** | PASS (≤60 s) |
 
-The API range above describes the four endpoint p95 medians, not end-to-end CDC latency. The extra **≤9.6 s ETL stretch target remains unmet**; it is not an SRS release gate. See [all three pairs and regression evidence](docs/RELEASE-V2.0.0.md) and the [complete strict comparator report](benchmarks/baselines/comparison.md). Readiness is based on local evidence; no remote CI result for this revision or new release is claimed. The benchmark predates the final warmup/CDC reliability fixes; see the release audit for validation boundaries.
+The API range above describes the four endpoint p95 medians, not end-to-end CDC latency. The extra **≤9.6 s ETL stretch target remains unmet**; it is not an SRS release gate. See [all three pairs and regression evidence](docs/RELEASE-V2.0.0.md) and the [complete strict comparator report](benchmarks/baselines/comparison.md). These benchmark results are local evidence, separate from the [passing v2.0.1 release CI](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47850333376). The benchmark predates the final warmup/CDC reliability fixes; see the [v2.0.1 release notes](docs/RELEASE-V2.0.1.md) for validation boundaries.
 
 ## Safe quickstart
 
@@ -76,7 +78,8 @@ Detailed [Iceberg/replay and PIT/ML commands](docs/OPERATIONS.md), [observabilit
 
 - [SRS V2 — requirements, release gates and resource budgets](docs/SRS-V2.md)
 - [Operations — startup, offline ML, DLQ and Bronze watcher](docs/OPERATIONS.md)
-- [v2.0.0 release audit — all pairs, tests and provenance](docs/RELEASE-V2.0.0.md)
+- [v2.0.1 release notes](docs/RELEASE-V2.0.1.md) · [Published release](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/releases/tag/v2.0.1)
+- [Historical local acceptance audit — all pairs, tests and provenance](docs/RELEASE-V2.0.0.md)
 - [V1 → V2 strict benchmark comparison](benchmarks/baselines/comparison.md)
 - [Full documentation index](docs/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Data flow](docs/DATA-FLOW.md) · [Local development](docs/LOCAL-DEVELOPMENT.md)
 - [Testing](docs/TESTING.md) · [Runbook](docs/RUNBOOK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Frozen V1 SRS](docs/SRS.md)
