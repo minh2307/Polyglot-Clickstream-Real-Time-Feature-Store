@@ -23,7 +23,7 @@ def test_monthly_layout_preserves_days_and_reconstructs_provenance_fail_closed(t
                                 ingested_at='2026-01-10T00:01:01Z')])
     spark = spark_for(config)
     try:
-        from etl.bronze_to_silver import BRONZE_RECORD_SCHEMA, normalize_silver
+        from etl.bronze_to_silver import normalize_silver
         from etl.contract import Contract
         from etl.config import parse_utc_timestamp
         from etl.lake_input import stage_record
@@ -34,8 +34,7 @@ def test_monthly_layout_preserves_days_and_reconstructs_provenance_fail_closed(t
                 doc = Contract.load('1.0').validate(record, parse_utc_timestamp(AS_OF)).document
                 assert doc is not None
                 stage_record(stream, doc, 'bronze/source.jsonl', 0, '0' * 64, '2026-01-10')
-        raw = spark.read.schema(lake.STAGING_SCHEMA).json(str(validated)).withColumn(
-            'doc', F.from_json('raw_json', BRONZE_RECORD_SCHEMA))
+        raw = spark.read.schema(lake.STAGING_SCHEMA).json(str(validated))
         lake._same_rows(normalize_silver(raw, 300_000, *lake.PROVENANCE, validated=True),
                         normalize_silver(raw, 300_000, *lake.PROVENANCE))
         lake.run_iceberg(spark, config, index)

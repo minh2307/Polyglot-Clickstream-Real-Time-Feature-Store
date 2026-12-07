@@ -50,6 +50,9 @@ public class MongoConfig {
         AppProperties.Ingestion ingestion = props.getIngestion();
         return builder -> builder
                 .writeConcern(WriteConcern.ACKNOWLEDGED)
+                .applyToConnectionPoolSettings(pool -> pool
+                        .minSize(8)
+                        .maxSize(50))
                 .applyToClusterSettings(cluster -> cluster.serverSelectionTimeout(
                         ingestion.getServerSelectionTimeoutMs(), TimeUnit.MILLISECONDS))
                 .applyToSocketSettings(socket -> socket

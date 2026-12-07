@@ -111,13 +111,19 @@ class ChangeStreamRunner:
 
                     records = []
                     limit = min(self._batch_size, max_events - processed) if max_events is not None else self._batch_size
-                    while len(records) < limit:
+                    # Bound accumulation even when a busy stream never returns an empty poll.
+                    deadline = time.monotonic() + 0.025
+                    if max_runtime_sec is not None:
+                        deadline = min(deadline, start_mono + max_runtime_sec)
+                    while len(records) < limit and (stop_check is None or not stop_check()):
                         change = stream.try_next()
                         if change is None:
                             break
                         full_doc = change.get("fullDocument")
                         if full_doc is not None:
                             records.append(ChangeEventRecord(change["_id"], change.get("clusterTime"), full_doc))
+                        if time.monotonic() >= deadline:
+                            break
                     if records:
                         handle_batch = getattr(self._sink, "handle_batch", None)
                         if handle_batch is not None:

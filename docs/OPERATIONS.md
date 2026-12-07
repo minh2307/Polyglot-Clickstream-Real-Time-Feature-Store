@@ -14,10 +14,13 @@ All common lifecycle workflows are exposed through [Makefile](../Makefile) and [
 | `make down` | Stop core stack, keep volumes | `docker compose --profile always-on down` |
 | `make offline-pipeline` | Sequential Iceberg → PIT → ML publish | `bash scripts/pipeline.sh offline` |
 | `make dlq-check` | Unified Mongo CDC DLQ + Lake quarantine check | `bash scripts/pipeline.sh dlq-check` |
+| `make watch-bronze` | Explicit opt-in file watcher, 32 MiB or 30 min | `python3 scripts/bronze_watcher.py` |
 | `make test` | Full regression suite | `bash scripts/run_regression_suite.sh` |
 | `make lint` | Python static lint (if `ruff` installed) | `ruff check --config pyproject.toml services pipelines analytics tools benchmarks` |
 
 ### `make offline-pipeline` Sequential Chain
+
+`make offline-pipeline` is the built-in sequential CLI entry point. Operators prepare explicit anchor records under `ML_ARTIFACT_DIR` (`ML_ANCHORS_NAME`, default `anchors.jsonl`, or script `--anchors`) and provide the observed-label cutoff below. Production scheduling is external: an Airflow DAG or Kubernetes `CronJob` invokes these CLI commands for 15–60 minute Bronze → Silver runs and nightly Gold/compaction, and owns retries and alerting.
 
 Training requires an explicit UTC cutoff through which labels are observable in the source snapshot. Set `LABEL_THROUGH` when using Make, or pass `--label-through` to the script. For example, after verifying that source labels are complete through the chosen timestamp:
 
@@ -66,7 +69,7 @@ Caller ─▶ POST /api/v2/ml/cart-abandonment/score {user_id, product_id}
                   └─ Return {risk, model_version, as_of}
 ```
 
-- **Measured latency & error budget:** In paired collection `040e7b9817` (`benchmarks/baselines/v2.json`), the median of three runs' ML score p95 values was `7.28 ms`, with zero measured HTTP errors. The feature-read timeout is `100 ms` (`0.10 s`).
+- **Measured latency & error budget:** In paired collection `b786773fde` (`benchmarks/baselines/v2.json`), the median of three ML score p95 values was `7.52 ms`, with zero measured HTTP errors. The feature-read timeout is `100 ms` (`0.10 s`).
 - **Fail-closed contract:** On timeout (`> 100 ms`), HTTP/Redis failure, non-finite/negative values, or `as_of`/identity mismatch, `ml-inference` **never substitutes `0` or stale defaults**. It cancels pending tasks and returns `HTTP 503` with `{"error": "DEPENDENCY_UNAVAILABLE", "trace_id": "<hex>"}` and header `X-Trace-Id`.
 - **Optional Exact Trending Decoupling:** In the core Java API (`ingestion-serving-api`), the secondary `streaming-redis` client (`ExactTrendingRedis`) is gated behind `APP_STREAMING_EXACT_ENABLED=true` and non-blank `APP_STREAMING_REDIS_HOST`. When disabled (default `always-on` profile), zero connections or warning logs hit `streaming-redis`, and `GET /api/v1/trending/products?precision=exact` fails closed with `HTTP 503` (`STORAGE_UNAVAILABLE`).
 
@@ -83,16 +86,54 @@ The `Makefile` and `scripts/pipeline.sh` targets are portable CLI entry points m
 | **3. Pre-ML Retraining** | Prior to periodic model refresh | Pin Iceberg `events` `snapshot_id` from `generation.json` → `duckdb-analytics --mode pit-dataset` → `ml-training` → `ml-inference` (`make offline-pipeline`) |
 | **4. Ad-hoc / Recovery** | After contract rule updates or late-event backfill | `spark-etl dlq-replay --contract-version 1.0 --limit N [--execute]` or scoped `INGEST_DATE`/`TARGET_DATE` backfill |
 
+### Opt-in local Bronze automation
+
+`make watch-bronze` runs a foreground, stdlib-only Python 3 watcher. It polls
+`data/lake/bronze/ingest_date=*/*.jsonl` every 60 seconds; temporary files are
+ignored. It launches `docker compose --profile batch run --rm spark-etl --storage
+iceberg --step all` when **unprocessed** bytes reach **32 MiB** or the oldest
+unprocessed file reaches **30 minutes**. No watcher starts with `make up`, and no
+Compose profile includes it. Stop it before collecting benchmarks.
+
+```bash
+make watch-bronze
+make watch-bronze WATCH_BRONZE_ARGS='--interval-seconds 60 --min-bytes 33554432 --max-age-seconds 1800'
+python3 scripts/bronze_watcher.py --once --dry-run
+# cron alternative: check thresholds every minute, or install the same command in a systemd timer
+* * * * * cd /path/to/repo && /usr/bin/python3 scripts/bronze_watcher.py --once
+# Fixed 30-minute schedule, sharing the same non-blocking Spark lock:
+*/30 * * * * cd /path/to/repo && flock -n /tmp/clickstream-spark-etl.lock docker compose --profile batch run --rm spark-etl --storage iceberg --step all
+```
+
+The watcher and `make offline-pipeline` share `/tmp/clickstream-spark-etl.lock`.
+Use this same `flock -n` wrapper for manual Spark/compaction runs; an unwrapped
+Docker command does not participate in the lock. Contention skips a poll;
+failures leave files pending for a later poll. At least 4,608 MiB free on `/` is
+required before launch. No overlapping Spark containers are queued by the watcher.
+
+State is stored atomically at `data/state/bronze_watcher_state.json` (Git-ignored),
+using relative file names, byte sizes and nanosecond mtimes. Files arriving or
+changing during a run remain pending. Only successful runs with a matching SHA-256 in the published Iceberg generation checkpoint advance state; files outside an inherited `INGEST_DATE` scope or awaiting a committed watermark remain pending.
+`--dry-run` uses a separate `.dry-run` state file, so repeated simulations are
+deterministic and never consume real work. Use `--bronze-dir`, `--state-file` and
+`--lock-file` for isolated tests; production callers must share the default lock.
+A custom `--bronze-dir` requires a matching Compose volume override; the default Compose file mounts this repository’s `data/lake`.
+
+The watcher runs Spark only. **`make offline-pipeline` additionally requires valid
+anchor records and an observed-label cutoff (`LABEL_THROUGH` / `--label-through`)
+before PIT/ML stages run.** See the sequential chain above; file arrival alone
+does not supply these inputs.
+
 ### Component Boundary Matrix
 
 | Component | Engine / Store | Latency Profile | Primary Responsibility |
 | :--- | :--- | :--- | :--- |
-| **Hot CDC + Redis Lua** | Python + Redis 7 (`noeviction`) | `< 15 ms` online read p95 (`3.25–3.54 ms` v2.0.0); `621 ms` median CDC lag p95 | Exact rolling-window online features, recent views, session/cart state, approximate trending |
+| **Hot CDC + Redis Lua** | Python + Redis 7 (`noeviction`) | `< 15 ms` online read p95 (1.66 ms trending median in `b786773fde`); `619 ms` median CDC lag p95 | Exact rolling-window online features, recent views, session/cart state, approximate trending |
 | **Cold CDC** | Python + MongoDB `rs0` oplog | Buffered flush (`5 s` / `500` events) | Immutable Bronze JSONL archive + SHA-256 `bronze_archive_watermarks` |
-| **Spark Iceberg ETL** | PySpark 3.5.3 + Iceberg 1.10.0 | Seconds to minutes (`16.63 s` incremental benchmark; runtime gate waived for v2.0.0) | Contract validation, deterministic dedup/conflict resolution, ACID `MERGE`, Gold tables, `rewrite_data_files` compaction, SQLite quarantine |
+| **Spark Iceberg ETL** | PySpark 3.5.3 + Iceberg 1.10.0 | Seconds to minutes (`10.90 s` incremental benchmark; no waiver) | Contract validation, deterministic dedup/conflict resolution, ACID `MERGE`, Gold tables, `rewrite_data_files` compaction, SQLite quarantine |
 | **DuckDB OLAP / PIT** | DuckDB 1.4.3 (`iceberg` ext) | Sub-second to seconds (`768 MB` cap) | Ad-hoc OLAP summaries, Online/Offline feature parity audits, leakage-free `ASOF LEFT JOIN` PIT dataset generation |
 
-> **Why Spark is never placed on the `< 15 ms` online serving path:** The measured Spark incremental job took `16.63 s`; startup and stage costs were not isolated in that end-to-end measurement. Online inference reads Redis Lua rolling windows while Spark maintains offline tables. See the scoped [ETL waiver](waivers/WAIVER-V2.0.0-ETL-01.md) for acceptance and profiling follow-up.
+> **Why Spark stays outside the online serving path:** The measured incremental Spark median is `10.90 s`; Redis Lua supplies online features. See the [current strict acceptance report](RELEASE-V2.0.0.md) for timing and gate evidence.
 
 ---
 

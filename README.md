@@ -1,8 +1,10 @@
 # Polyglot Clickstream & Real-Time Feature Store — v2.0.0
 
-Java 21 ingestion, MongoDB CDC, Redis online features, an Apache Iceberg lakehouse and DuckDB point-in-time datasets, with optional ONNX scoring, monitoring and exact event-time streaming.
+Two-speed clickstream processing: millisecond online features and ONNX scoring alongside an ACID Apache Iceberg lakehouse.<br>
+Java 21, MongoDB CDC and Redis Lua serve features; PySpark and DuckDB build reproducible point-in-time training datasets.<br>
+Verified endpoint p95 medians: **2.59–5.84 ms** for the API and **8.50 ms** for ONNX inference.
 
-**Release acceptance: READY FOR v2.0.0 with an approved ETL waiver.** The multi-day pair passes the Iceberg file and byte targets. Incremental ETL remains 14.28% slower than V1 and is accepted only under [WAIVER-V2.0.0-ETL-01](docs/waivers/WAIVER-V2.0.0-ETL-01.md). See the [release acceptance audit](docs/RELEASE-V2.0.0.md) for CI provenance; the final source commit must pass its own CI run before publication.
+**v2.0.0 — READY FOR RELEASE** · Phase **7–10 PASS** · **208/208** regression tests · **61/61** harness tests · **48/48** SHA-256 artifacts. Phase **11 DEFERRED** (optional streaming). See the [release audit](docs/RELEASE-V2.0.0.md).
 
 ## Architecture
 
@@ -10,145 +12,71 @@ Java 21 ingestion, MongoDB CDC, Redis online features, an Apache Iceberg lakehou
 flowchart LR
   Client --> API[Java 21 / Spring Boot API]
   API --> Mongo[(MongoDB rs0)]
-  Mongo --> Hot[Hot CDC / Redis Lua]
-  Hot --> Redis[(Redis online features)]
+  Mongo --> Hot[Python Hot CDC]
+  Hot --> Redis[(Redis / atomic Lua features)]
   Redis --> API
-  Mongo --> Cold[Cold CDC / SHA-256 checkpoints]
-  Cold --> Bronze[Immutable Bronze JSONL]
-  Bronze --> Spark[Spark / contracts / DLQ replay]
-  Spark --> Iceberg[(Iceberg Silver and Gold)]
-  Iceberg --> DuckDB[DuckDB ASOF JOIN / PIT]
-  DuckDB --> Train[Offline LightGBM to ONNX]
-  Train --> Score[FastAPI ONNX scoring]
-  Score --> API
-  Mongo -. optional bridge .-> Broker[Redpanda / Schema Registry]
-  Broker --> Worker[Event-time worker]
-  Worker --> Exact[(Separate exact Redis)]
-  Exact --> API
-  API -. metrics .-> Monitor[Optional Prometheus / Grafana]
+  Score[FastAPI / ONNX Runtime] --> API
+  Mongo --> Cold[Python Cold CDC]
+  Cold --> Bronze[Immutable Bronze / SHA-256]
+  Bronze --> Spark[PySpark / Iceberg Silver-Gold]
+  Spark --> DuckDB[DuckDB / point-in-time datasets]
+  DuckDB --> Train[LightGBM / ONNX export]
+  Train --> Score
 ```
 
-| Phase | Capabilities |
-| --- | --- |
-| 7 | Java 21 virtual threads, unordered MongoDB bulk ingestion, Redis Lua token bucket, rolling-window feature reads and matched benchmark harness. |
-| 8 | Local HadoopCatalog Iceberg, versioned data contracts, immutable Bronze, idempotent quarantine replay, MERGE and snapshot verification in Spark and DuckDB. Parquet remains available. |
-| 9 | DuckDB `ASOF LEFT JOIN` PIT datasets, future-data exclusion, offline LightGBM training, decoupled ONNX FastAPI inference, approved one-way search mappings and rollback. |
-| 10 | Opt-in Prometheus/Grafana, end-to-end `trace_id`, readiness-gated Redis rebuilding and isolated `chaos_verify.sh` fault tests. |
-| 11 | Opt-in Redpanda, backward-compatible Avro Schema Registry, durable offset commits, separate Redis projection and finalized exact event-time trending. |
+| Path | Technology roles | Verified behavior |
+| --- | --- | --- |
+| Online serving | Java 21 API → MongoDB → Python Hot CDC → Redis Lua; the API reads online features for clients and ONNX inference. | API and ONNX endpoint p95 medians **<10 ms**; asynchronous Hot CDC p95 **618 ms**. |
+| Offline lakehouse & ML | Cold CDC → immutable Bronze + SHA-256 → PySpark / Apache Iceberg Silver–Gold monthly partitions → DuckDB PIT → LightGBM / ONNX export. | ACID snapshots, exact `DECIMAL(18,2)`, contract validation, replay and cross-engine parity. |
 
 ## Quantitative results
 
-Collection `040e7b9817` measured three alternating V1/V2 pairs. Both releases used the same 6,000-row core fixture and 22,832 archived events across four historical days. Historical rows were declared by SHA-256 in the plan before collection. Strict verification checked all 48 artifact references. V1 was frozen at tag `v1.0.0`. V2 was measured from the working tree at `b0c2230746382de8dc2e0699a4b56cd856b6ab32`.
+Cohort **`dd7374ab0d`**: medians of three complete alternating V1/V2 pairs, using the same 6,000-row core fixture and 22,832 historical rows. All strict Phase 7–10 gates pass; all **48/48 artifact references** match their SHA-256 digests.
 
-| Metric | Unit | V1 | V2 | Improvement | Gate |
-| --- | --- | ---: | ---: | ---: | --- |
-| Incremental ETL runtime | ms | 14,553.97 | 16,632.07 | -14.28% | WAIVED (strict FAIL) |
-| Small active data files | tệp | 20.00 | 9.00 | +55.00% | PASS |
-| Active data size | MiB | 1.34 | 0.79 | +40.96% | PASS |
-| Hot CDC p95 | ms | 1,657.00 | 621.00 | +62.52% | PASS |
-| Batch ingest p95 | ms | 556.42 | 17.68 | +96.82% | PASS |
-| API peak RAM | MiB | 398.70 | 313.60 | +21.34% | PASS |
-| Batch 100 throughput | event/s | 1,036.69 | 14,535.40 | +1302.10% | PASS |
-| Redis rebuild MTTR | ms | N/A | 6,048.40 | N/A | PASS |
+| Metric | V1 median | V2 median | Result |
+| --- | ---: | ---: | --- |
+| Incremental ETL | 15.073 s | **10.460 s** | **30.61% faster** (gate ≥20%) |
+| Small active files | 20 | **8** | **60.00% fewer** (gate ≥30%) |
+| Active data bytes | 1,405,853 | **744,578** | **47.04% smaller** (gate ≥5%) |
+| Hot CDC p95 | 1,878 ms | **618 ms** | PASS (<1,000 ms) |
+| API p95: single / trending / user / product | 5.97 / 3.53 / 3.44 / 3.29 ms | **5.84 / 2.98 / 3.17 / 2.59 ms** | PASS |
+| Batch ingest p95 | 157.546 ms | **13.147 ms** | **91.66% lower** |
+| Batch-100 throughput | 1,009.56 event/s | **10,897.35 event/s** | PASS (≥500 event/s) |
+| API peak RAM | 429,391,872 bytes | **358,717,850 bytes** | **16.46% lower** |
+| ONNX inference p95 | N/A | **8.50 ms** | PASS (<20 ms) |
+| Redis chaos MTTR | N/A | **6.04 s** | PASS (≤60 s) |
 
-Pre-push validation verified **180 distinct tests**: 45 Java, 20 CDC, 32 Spark, 12 DuckDB, 3 simulator, 12 ML, 44 harness and 12 streaming tests. The initial full invocation reached Phase 11 but its host Python lacked dependencies; those 12 tests then passed using the prepared Python environment and temporary real Redis. The new offline label-cutoff check passed in the 44-test harness rerun. Isolated chaos passed. Optional local Phase 11 broker and performance runs remained DEFERRED because available RAM was below 8 GiB. The [full comparator report](benchmarks/baselines/comparison.md) lists every threshold and check.
+The API range above describes the four endpoint p95 medians, not end-to-end CDC latency. The extra **≤9.6 s ETL stretch target remains unmet**; it is not an SRS release gate. See [all three pairs and regression evidence](docs/RELEASE-V2.0.0.md) and the [complete strict comparator report](benchmarks/baselines/comparison.md). Readiness is based on local evidence; no remote CI result for this revision or new release is claimed. The benchmark predates the final warmup/CDC reliability fixes; see the release audit for validation boundaries.
 
 ## Safe quickstart
 
-Docker Engine with Compose v2 supporting `!override`, Bash, Python 3 and curl are required. Preserve **4608 MiB free** on the host; run Spark and DuckDB sequentially. The optional streaming gate requires **more than 20 GB free** on every relevant filesystem and **8 GiB available RAM**. A low-resource host must stop at `DEFERRED`; see [resource limits](docs/SRS-V2.md#9-kiến-trúc-data-contracts-bố-trí-thư-mục-và-ngân-sách). Build commands below download dependencies: run only after checking headroom.
+Requires Docker Engine with Compose v2 supporting `!override`, Bash, Python 3 and curl. Keep **4608 MiB free** and run batch jobs sequentially. Before the offline ML pipeline, prepare `anchors.jsonl` and export a verified observed-label cutoff as `LABEL_THROUGH`; follow the [operations prerequisites](docs/OPERATIONS.md).
 
 ```bash
-# Unified CLI / Makefile entry points (see docs/OPERATIONS.md):
-make up                 # Start core always-on stack
-LABEL_THROUGH='<observed-label UTC cutoff>' make offline-pipeline
-                        # Sequential Spark Iceberg -> DuckDB PIT -> ML train -> ML inference
-make dlq-check          # Inspect MongoDB CDC DLQ + Spark Iceberg quarantine
-make test               # Run full regression suite
+make up                 # Start the core stack
+make offline-pipeline   # Spark → DuckDB PIT → ML training → inference
+make dlq-check          # Inspect CDC DLQ and lake quarantine
+make watch-bronze       # Optional foreground watcher; run in another terminal
+make test               # Run the full regression suite
+make down               # Stop the core stack; preserve volumes
 ```
 
-```bash
-df -h /
-cp -n .env.example .env
-docker compose --profile '*' config --quiet
-APP_REDIS_ENABLED=true APP_ABANDON_WORKER_ENABLED=true \
-  docker compose --profile always-on up -d --build
-curl -fsS http://127.0.0.1:8080/actuator/health
-# Preserve volumes when stopping:
-docker compose --profile always-on down
-```
+`make watch-bronze` is explicit opt-in: 60-second polling, triggered at 32 MiB unprocessed Bronze or 30-minute oldest-file age. It starts no scheduler and never launches with `make up`; see [watcher operations](docs/OPERATIONS.md#opt-in-local-bronze-automation).
 
-The API defaults to loopback port 8080. Set `API_HOST_PORT` and update probes together when using another port. The minimal `phase1` profile keeps Redis and the abandon worker disabled. The limiter is opt-in via `APP_RATE_LIMIT_ENABLED=true` and requires Redis. Credentials belong in ignored `.env` files.
+Phase 11 streaming is optional and remains **DEFERRED** for this cohort: it was not opted into and lacks matched 50/100-VU evidence. Per **NFR-11.1 / §9**, hosts below **8 GiB available RAM**, or without **>20 GB free on each relevant filesystem**, must defer local streaming. The recorded final check had 9.02 GiB available RAM; low RAM is not claimed as this cohort's deferral reason.
 
-### Iceberg and lake DLQ replay
-
-```bash
-docker compose --profile batch run --rm spark-etl --storage iceberg --step all
-docker compose --profile analytics run --rm duckdb-analytics --storage iceberg --mode summary
-# Preview, then execute deterministic repairs only after reviewing the preview:
-docker compose --profile batch run --rm spark-etl dlq-replay --contract-version 1.0 --limit 20
-docker compose --profile batch run --rm spark-etl dlq-replay --contract-version 1.0 --limit 20 --execute
-```
-
-Lake quarantine replay is distinct from Mongo CDC `dead_letter_events` replay; the latter is documented in the [runbook](docs/RUNBOOK.md).
-
-### PIT datasets and ML
-
-Prepare `anchors.jsonl` in `${ML_ARTIFACT_DIR:-./data/ml}` using the anchor contract in [SRS Phase 9](docs/SRS-V2.md#6-phase-9--point-in-time-feature-store-và-ml-consumer-thời-gian-thực). Use the published events snapshot ID from `data/lake/iceberg/generation.json`, not a timestamp.
-
-```bash
-SNAPSHOT_ID=123  # Replace with the published events snapshot ID.
-docker compose --profile analytics run --rm duckdb-analytics \
-  --storage iceberg --mode pit-dataset --snapshot-id "$SNAPSHOT_ID" \
-  --anchors /artifacts/anchors.jsonl --output /artifacts/pit.jsonl
-docker compose --profile ml run --rm ml-training --dataset /artifacts/pit.jsonl \
-  --output /artifacts/model --model-version model-v1
-docker compose --profile ml up -d --build ml-inference
-```
-
-Scoring and search normalization endpoints listen internally on `ml-inference:8000`; the model bundle is validated at startup. See [ML and search verification](docs/TESTING.md#4-phase-9-point-in-time-data-scoring-and-search-recovery) for label availability, mapping publication and rollback.
-
-### Opt-in observability
-
-Set `GRAFANA_ADMIN_PASSWORD` in your environment before startup. Start the core stack first.
-
-```bash
-docker compose --profile observability up -d --build prometheus grafana clickstream-metrics
-```
-
-Prometheus and Grafana bind to loopback ports 9090 and 3000. The API and CDC propagate `X-Trace-Id` / `trace_id`; see [observability and chaos](docs/TESTING.md#5-phase-10-monitoring-and-isolated-recovery).
-
-### Opt-in exact event-time streaming
-
-```bash
-python3 benchmarks/streaming_preflight.py && \
-  APP_REDIS_ENABLED=true APP_ABANDON_WORKER_ENABLED=true \
-  APP_STREAMING_EXACT_ENABLED=true APP_STREAMING_REDIS_HOST=streaming-redis \
-  docker compose --profile always-on --profile streaming-v2 up -d --build
-curl -fsS 'http://127.0.0.1:8080/api/v1/trending/products?precision=exact'
-```
-
-The preflight exits 2 with `DEFERRED` when disk ≤20 GB or RAM is insufficient. Kafka `redpanda:9092`, Registry `http://redpanda:8081` and `streaming-redis:6379` are internal endpoints. Exact queries return 503 until a cutoff is finalized; the default trending route stays approximate. [Streaming operations and limitations](services/streaming-v2/README.md).
-
-### Isolated chaos and CI
-
-Use a fresh project/output path. Preflight is read-only; `--execute` applies faults exclusively to the disposable test stack after isolation checks.
-
-```bash
-scripts/chaos_verify.sh --project phase10-chaos-release --fixture benchmarks/fixtures/phase10 \
-  --out benchmarks/raw/phase10-release/chaos.json
-scripts/chaos_verify.sh --project phase10-chaos-release --fixture benchmarks/fixtures/phase10 \
-  --out benchmarks/raw/phase10-release/chaos.json --execute
-# Full regression requires the locally built CI images, Maven cache and sufficient headroom:
-RUN_PHASE10_CHAOS=1 RUN_PHASE11_TESTS=1 bash scripts/run_regression_suite.sh
-# Fast harness checks:
-python3 -m unittest discover -s benchmarks/tests -v
-```
-
-The [GitHub Actions workflow](.github/workflows/ci.yml) builds images and runs Java, CDC, Spark, DuckDB, simulator, ML, benchmark harness, chaos and streaming tests. [CI run #18](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47513927088) passed all five jobs, including the Phase 11 broker integration smoke, at commit `3f77831`. It predates the Iceberg/CDC optimizations in this acceptance review; use the final source commit's checks for publication. Benchmark exceptions require an explicit scoped waiver; the strict comparator remains unchanged.
+<a id="iceberg-and-lake-dlq-replay"></a>
+<a id="pit-datasets-and-ml"></a>
+<a id="opt-in-observability"></a>
+<a id="opt-in-exact-event-time-streaming"></a>
+<a id="isolated-chaos-and-ci"></a>
+Detailed [Iceberg/replay and PIT/ML commands](docs/OPERATIONS.md), [observability and isolated chaos verification](docs/TESTING.md#5-phase-10-monitoring-and-isolated-recovery), and [optional streaming operations](services/streaming-v2/README.md) are maintained in their runbooks. API defaults to loopback port 8080; credentials belong in ignored `.env` files.
 
 ## Documentation
 
-- [Documentation index](docs/README.md), [SRS V2 and release gates](docs/SRS-V2.md), [frozen V1 SRS](docs/SRS.md).
-- [Architecture](docs/ARCHITECTURE.md), [data flow](docs/DATA-FLOW.md), [local development](docs/LOCAL-DEVELOPMENT.md).
-- [Operations & ML scoring guide](docs/OPERATIONS.md), [testing](docs/TESTING.md), [runbook](docs/RUNBOOK.md), [troubleshooting](docs/TROUBLESHOOTING.md).
-- [v2.0.0 acceptance audit and benchmark provenance](docs/RELEASE-V2.0.0.md).
+- [SRS V2 — requirements, release gates and resource budgets](docs/SRS-V2.md)
+- [Operations — startup, offline ML, DLQ and Bronze watcher](docs/OPERATIONS.md)
+- [v2.0.0 release audit — all pairs, tests and provenance](docs/RELEASE-V2.0.0.md)
+- [V1 → V2 strict benchmark comparison](benchmarks/baselines/comparison.md)
+- [Full documentation index](docs/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Data flow](docs/DATA-FLOW.md) · [Local development](docs/LOCAL-DEVELOPMENT.md)
+- [Testing](docs/TESTING.md) · [Runbook](docs/RUNBOOK.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Frozen V1 SRS](docs/SRS.md)

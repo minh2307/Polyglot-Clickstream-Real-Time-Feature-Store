@@ -18,7 +18,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
@@ -46,6 +45,10 @@ public class RequestBodySizeLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
+        String method = request.getMethod();
+        if ("GET".equals(method) || "HEAD".equals(method) || "OPTIONS".equals(method)) {
+            return true;
+        }
         String path = request.getRequestURI();
         return path == null || !path.startsWith("/api/");
     }
@@ -58,6 +61,10 @@ public class RequestBodySizeLimitFilter extends OncePerRequestFilter {
         long contentLength = request.getContentLengthLong();
         if (contentLength > maxBodyBytes) {
             writeTooLarge(request, response);
+            return;
+        }
+        if (contentLength >= 0) {
+            filterChain.doFilter(request, response);
             return;
         }
 
@@ -135,7 +142,7 @@ public class RequestBodySizeLimitFilter extends OncePerRequestFilter {
     private static class CountingServletInputStream extends ServletInputStream {
         private final ServletInputStream delegate;
         private final long maxBytes;
-        private final AtomicLong bytesRead = new AtomicLong(0);
+        private long bytesRead;
 
         CountingServletInputStream(ServletInputStream delegate, long maxBytes) {
             this.delegate = delegate;
@@ -161,7 +168,8 @@ public class RequestBodySizeLimitFilter extends OncePerRequestFilter {
         }
 
         private void incrementAndCheck(int delta) {
-            if (bytesRead.addAndGet(delta) > maxBytes) {
+            bytesRead += delta;
+            if (bytesRead > maxBytes) {
                 throw new PayloadTooLargeException(
                         "Request payload exceeds maximum limit of " + maxBytes + " bytes");
             }

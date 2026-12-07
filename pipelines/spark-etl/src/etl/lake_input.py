@@ -157,13 +157,12 @@ def content_digest(document) -> str:
 
 
 def stage_record(stream, document, source, offset, raw_sha, ingest_date) -> str:
-    doc_json = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_finite_decimal)
     content_sha = content_digest(document)
     stream.write(json.dumps({
-        "raw_json": doc_json, "ingest_date_str": ingest_date,
+        "doc": document, "ingest_date_str": ingest_date,
         "_source_uri": source, "_source_offset": offset, "_raw_sha256": raw_sha,
         "_content_sha256": content_sha, "_ingest_version": document["ingested_at"],
-    }, ensure_ascii=False) + "\n")
+    }, ensure_ascii=False, sort_keys=True, default=_finite_decimal) + "\n")
     return content_sha
 
 

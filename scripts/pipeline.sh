@@ -242,7 +242,7 @@ cmd_offline() {
   mkdir -p "$LAKE_DIR" "$ML_ARTIFACT_DIR"
 
   log "[1/5] Running Spark Iceberg ETL (Bronze -> Silver -> Gold)..."
-  docker compose --profile batch run --rm spark-etl --storage iceberg --step all
+  flock -n /tmp/clickstream-spark-etl.lock docker compose --profile batch run --rm spark-etl --storage iceberg --step all
 
   log "[2/5] Reading and validating committed Iceberg snapshot_id from ${LAKE_DIR}/iceberg/generation.json..."
   local gen_meta generation_num snapshot_id

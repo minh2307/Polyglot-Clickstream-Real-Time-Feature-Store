@@ -3,6 +3,7 @@
 from decimal import Decimal
 import json
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from pyspark.sql.types import DecimalType
 import pytest
@@ -11,6 +12,33 @@ from etl.bronze_to_silver import run_bronze_to_silver
 from etl.config import EtlConfig
 from etl.silver_to_gold import run_silver_to_gold
 from etl.spark_session import create_spark_session
+
+
+def test_short_batch_session_uses_tier_one_compilation_with_explicit_overrides():
+    builder = MagicMock()
+    builder.appName.return_value = builder.master.return_value = builder.config.return_value = builder
+    with patch("etl.spark_session.SparkSession", builder=builder), patch("etl.spark_session.Path.is_file", return_value=False):
+        create_spark_session(extra_conf={"spark.sql.shuffle.partitions": "3"})
+    settings = dict(call.args for call in builder.config.call_args_list)
+    assert settings["spark.driver.extraJavaOptions"] == "-XX:+TieredCompilation -XX:TieredStopAtLevel=1"
+    assert settings["spark.executor.extraJavaOptions"] == settings["spark.driver.extraJavaOptions"]
+    assert settings["spark.driver.memory"] == "768m"
+    assert settings["spark.sql.shuffle.partitions"] == "3"
+    assert settings["spark.ui.enabled"] == "false"
+    assert settings["spark.sql.codegen.wholeStage"] == "false"
+
+
+def test_optional_cds_archive_uses_auto_fallback_and_stderr_with_operator_overrides():
+    builder = MagicMock()
+    builder.appName.return_value = builder.master.return_value = builder.config.return_value = builder
+    with patch("etl.spark_session.SparkSession", builder=builder), patch("etl.spark_session.Path.is_file", return_value=True):
+        create_spark_session(extra_conf={"spark.executor.extraJavaOptions": "-XX:TieredStopAtLevel=2"})
+    settings = dict(call.args for call in builder.config.call_args_list)
+    assert "-Xshare:auto" in settings["spark.driver.extraJavaOptions"]
+    assert "-XX:SharedArchiveFile=/opt/spark-cds/spark-etl.jsa" in settings["spark.driver.extraJavaOptions"]
+    assert "-Xlog:cds*=warning:stderr" in settings["spark.driver.extraJavaOptions"]
+    assert "ArchiveClassesAtExit" not in settings["spark.driver.extraJavaOptions"]
+    assert settings["spark.executor.extraJavaOptions"] == "-XX:TieredStopAtLevel=2"
 
 
 @pytest.fixture(scope="module")

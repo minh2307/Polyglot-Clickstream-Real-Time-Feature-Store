@@ -1,7 +1,7 @@
 SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
-.PHONY: help up down offline-pipeline dlq-check test lint
+.PHONY: help up down offline-pipeline dlq-check test lint watch-bronze
 
 help: ## Show available operational targets
 	@echo "Polyglot Clickstream & Real-Time Feature Store — Operations"
@@ -29,3 +29,6 @@ lint: ## Run ruff check across Python modules using root pyproject.toml (if inst
 	else \
 		echo "[lint] ruff not installed; skipping (install with: pip install ruff)"; \
 	fi
+
+watch-bronze: ## Opt-in Bronze watcher (32 MiB or 30 min); never started by make up
+	python3 scripts/bronze_watcher.py $(WATCH_BRONZE_ARGS)

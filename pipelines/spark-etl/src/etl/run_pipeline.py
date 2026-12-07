@@ -5,6 +5,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import sys
+from time import perf_counter
 from typing import Optional
 
 from .bronze_to_silver import run_bronze_to_silver
@@ -64,17 +65,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             summary, code = run_replay(config, args.contract_version, args.limit, args.execute, spark_factory)
             print(json.dumps(summary, default=str))
             return code
+        started = perf_counter()
         spark = spark_factory(config)
+        startup_ms = (perf_counter() - started) * 1000
     except InputError as err:
         print(str(err), file=sys.stderr)
         return 2
     summary: dict[str, object] = {"step": args.step}
     try:
         if args.command == "compact":
-            print(json.dumps(compact(spark, config), default=str))
+            summary = compact(spark, config)
+            summary.setdefault("timing_ms", {})["startup"] = startup_ms
+            print(json.dumps(summary, default=str))
             return 0
         if args.storage == "iceberg":
             summary = run_iceberg(spark, config, args.archive_index, args.contract_version or DEFAULT_VERSION, args.step)
+            summary["timing_ms"]["startup"] = startup_ms
             print(json.dumps(summary, default=str))
             return 0
         if args.step in ("all", "bronze-to-silver"):

@@ -63,11 +63,11 @@ public class EventEnvelopeValidator {
             );
         }
 
-        String majorVersion = request.schemaVersion().split("\\.")[0];
-        if (!"1".equals(majorVersion)) {
+        String schemaVersion = request.schemaVersion();
+        if (!"1".equals(schemaVersion) && !schemaVersion.startsWith("1.")) {
             throw new EventValidationException(
                     "UNSUPPORTED_SCHEMA_VERSION",
-                    "Unsupported schema_version: " + request.schemaVersion(),
+                    "Unsupported schema_version: " + schemaVersion,
                     List.of(new FieldErrorDetail("schema_version", "only major version 1.x is supported"))
             );
         }

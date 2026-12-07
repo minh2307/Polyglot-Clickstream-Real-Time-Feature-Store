@@ -238,10 +238,10 @@ def normalize_silver(raw_df: DataFrame, late_threshold_ms: int, *provenance: str
         event_ts.alias("event_timestamp"),
         ingested_ts.alias("ingested_at"),
         F.to_date(F.col("ingest_date_str")).alias("ingest_date"),
-        (
+        ((F.unix_millis(ingested_ts) - F.unix_millis(event_ts)) if validated else (
             (F.unix_micros(ingested_ts) / F.lit(1000)).cast("bigint")
             - (F.unix_micros(event_ts) / F.lit(1000)).cast("bigint")
-        ).alias("ingestion_lag_ms"),
+        )).alias("ingestion_lag_ms"),
         F.lit(False).alias("is_late_event"),
         p.getField("product_id").alias("product_id"),
         p.getField("category").alias("category"),

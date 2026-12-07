@@ -7,8 +7,9 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HexFormat;
 import java.util.Locale;
-import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,8 @@ public class TraceFilter extends OncePerRequestFilter {
     public static final String HEADER = "X-Trace-Id";
     public static final String TRACE_KEY = "trace_id";
     private static final Pattern HEX_ID = Pattern.compile("[0-9A-Fa-f]{32}");
+    private static final String ZERO_TRACE = "0".repeat(32);
+    private static final HexFormat HEX = HexFormat.of();
     private static final Logger LOG = LoggerFactory.getLogger(TraceFilter.class);
     private final Path recoveryGate;
 
@@ -33,10 +36,11 @@ public class TraceFilter extends OncePerRequestFilter {
     }
 
     static String traceId(String supplied) {
-        if (supplied != null && HEX_ID.matcher(supplied).matches() && !supplied.equals("0".repeat(32))) {
+        if (supplied != null && HEX_ID.matcher(supplied).matches() && !supplied.equals(ZERO_TRACE)) {
             return supplied.toLowerCase(Locale.ROOT);
         }
-        return UUID.randomUUID().toString().replace("-", "");
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        return HEX.toHexDigits(rng.nextLong()) + HEX.toHexDigits(rng.nextLong());
     }
 
     @Override
@@ -46,7 +50,9 @@ public class TraceFilter extends OncePerRequestFilter {
         String trace = traceId(request.getHeader(HEADER));
         MDC.put(TRACE_KEY, trace);
         response.setHeader(HEADER, trace);
-        String path = request.getRequestURI().substring(request.getContextPath().length());
+        String contextPath = request.getContextPath();
+        String uri = request.getRequestURI();
+        String path = contextPath.isEmpty() ? uri : uri.substring(contextPath.length());
         try {
             if (recoveryGate != null && Files.exists(recoveryGate) && guardedPath(path)) {
                 response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);

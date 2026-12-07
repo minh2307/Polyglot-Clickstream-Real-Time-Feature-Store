@@ -18,6 +18,86 @@ from compare_releases import ROLES, ROUTES, main, sha256
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_v2_low_pause_jvm_opts_and_keepalive_warmup_burst(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from collect_core import Collection, IMAGES
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            v1_ev, v2_ev = root / "v1", root / "v2"
+            v1_ev.mkdir(); v2_ev.mkdir()
+            v1_stack = Collection(root, root, v1_ev, root / "v1.json", "v1", IMAGES, False, 10)
+            v2_stack = Collection(root, root, v2_ev, root / "v2.json", "v2", IMAGES, False, 10)
+            self.assertEqual(v1_stack.env["BENCH_JAVA_OPTS"], "-Xms256m -Xmx512m -XX:+UseG1GC")
+            self.assertIn("-XX:MaxGCPauseMillis=20", v2_stack.env["BENCH_JAVA_OPTS"])
+            self.assertIn("-XX:CICompilerCount=2", v2_stack.env["BENCH_JAVA_OPTS"])
+
+            counts = {"single": 0, "batch": 0, "trending": 0, "user": 0, "product": 0}
+            lock = threading.Lock()
+
+            class Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                def log_message(self, *_args): pass
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    self.rfile.read(length)
+                    if self.path == "/api/v1/events":
+                        with lock: counts["single"] += 1
+                        body = b'{"status":"DUPLICATE_IGNORED"}'
+                        self.send_response(200)
+                    else:
+                        with lock: counts["batch"] += 1
+                        body = b'{"accepted_count":0,"duplicate_count":2}'
+                        self.send_response(202)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_GET(self):
+                    if self.path.startswith("/api/v1/trending/"):
+                        with lock: counts["trending"] += 1
+                    elif self.path.startswith("/api/v1/features/users/"):
+                        with lock: counts["user"] += 1
+                    elif self.path.startswith("/api/v1/features/products/"):
+                        with lock: counts["product"] += 1
+                    body = b'{}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                v2_stack.api = f"http://127.0.0.1:{server.server_port}"
+                plan = {
+                    "anchor": "2026-12-06T00:00:00Z",
+                    "users": ["u1", "u2"],
+                    "products": ["p1", "p2"],
+                    "warm": [{"event_id": "evt_warm_001"}, {"event_id": "evt_warm_002"}],
+                }
+                v2_stack.warmup_http_burst(plan, workers=2, rounds_per_worker=10, batch_workers=1, batch_rounds=3)
+                self.assertEqual(counts, {"single": 20, "batch": 3, "trending": 20, "user": 20, "product": 20})
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_spark_startup_tuning_applies_only_to_v2(self):
+        from collect_core import Collection
+        for release, heap, partitions in (("v1", "1280m", "8"), ("v2", "768m", "2")):
+            collection = Collection.__new__(Collection)
+            collection.source = collection.lake = collection.evidence = self.directory
+            collection.release, collection.iceberg = release, release == "v2"
+            collection.images = {"spark": "spark-image"}
+            collection.network, collection.project, collection.one_shot = "network", "project", set()
+            with patch("collect_core.disk"), patch("collect_core.shell", return_value=SimpleNamespace(
+                    stdout="{}", stderr="")) as execute:
+                collection.etl("spark", "--step", "all")
+            args = execute.call_args.args
+            self.assertIn(f"SPARK_DRIVER_MEMORY={heap}", args)
+            self.assertIn(f"SPARK_SHUFFLE_PARTITIONS={partitions}", args)
+
     def test_increment_counts_subtract_warm_rows_in_the_engine_reporting_scope(self):
         from collect_core import incremental_silver_count
         warm = [{'event_timestamp': '2026-12-01T12:00:00Z'},

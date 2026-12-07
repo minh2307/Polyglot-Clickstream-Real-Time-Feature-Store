@@ -1,4 +1,5 @@
-FROM python:3.11-slim-bookworm
+ARG SPARK_RUNTIME_IMAGE=runtime
+FROM python:3.11-slim-bookworm AS runtime
 
 WORKDIR /app
 
@@ -38,15 +39,27 @@ RUN mkdir -p /opt/iceberg && printf '%s\n' \
     '        time.sleep(2 ** attempt)' \
     | python3 -
 
-COPY src ./src
-COPY contracts ./contracts
-COPY tests ./tests
-
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 ENV PYTHONPATH=/app/src
 ENV PYTHONUNBUFFERED=1
 ENV SPARK_LOCAL_IP=127.0.0.1
 ENV ICEBERG_RUNTIME_JAR=/opt/iceberg/iceberg-spark-runtime-1.10.0.jar
 
+FROM ${SPARK_RUNTIME_IMAGE} AS final
+
+USER root
+WORKDIR /app
+RUN mkdir -p /opt/spark-cds && chown appuser:appgroup /opt/spark-cds
+
+COPY src ./src
+COPY contracts ./contracts
+COPY tests ./tests
+
 USER appuser
+RUN rm -f /opt/spark-cds/spark-etl.jsa \
+    && JAVA_TOOL_OPTIONS="-XX:ArchiveClassesAtExit=/opt/spark-cds/spark-etl.jsa -Xlog:cds*=warning:stderr" \
+       python -m etl.train_class_archive \
+    && test -s /opt/spark-cds/spark-etl.jsa \
+    && chmod 0444 /opt/spark-cds/spark-etl.jsa
+
 ENTRYPOINT ["python", "-m", "etl.run_pipeline"]

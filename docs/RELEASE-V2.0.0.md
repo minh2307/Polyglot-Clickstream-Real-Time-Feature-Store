@@ -1,62 +1,140 @@
-# v2.0.0 release acceptance — optimized paired benchmark, 2026-12-05
+# v2.0.0 release acceptance — strict paired benchmark, 2026-12-07
 
-**Verdict: READY FOR v2.0.0 with approved waiver `WAIVER-V2.0.0-ETL-01`.** The release owner approved the incremental ETL runtime exception on 2026-12-05 for collection `040e7b9817`. Incremental ETL remains 14.28% slower than frozen V1 and is the only failing comparator metric. The [waiver](waivers/WAIVER-V2.0.0-ETL-01.md) changes release acceptance only; raw measurements, thresholds and strict comparator exit codes remain unchanged. This is not a claim that the current uncommitted tree has passed remote CI.
+**Verdict: READY FOR v2.0.0.** All strict Phase 7–10 SRS release gates PASS for cohort `dd7374ab0d`: ETL is 30.61% faster (gate ≥20%), small active files fall 60.00% (gate ≥30%) and active bytes fall 47.04% (gate ≥5%). All 48/48 SHA-256 artifact references, 208/208 regression tests and 61/61 separately run harness tests passed. Phase 11 remains optional and DEFERRED. The benchmark was collected from the then-uncommitted source tree; the local integration below does not claim remote CI or a new release. No waiver is used.
 
-The [SRS V2](SRS-V2.md) has sections 1–10 and no custom Phase 12. Thresholds, frozen V1 code, Decimal precision and integrity checks were not relaxed. Commit and push were explicitly authorized after waiver approval; release tagging was not requested.
+## Verified gate results
 
-## Final gate results
+Collection **dd7374ab0d** contains three complete alternating V1/V2 pairs: 6,000 fixture rows, 22,832 historical rows over four days and 958 timed samples per online endpoint. **48/48 SHA-256 references** passed strict artifact verification. V1 code/JVM settings, fixture sizes, k6 workload, formulas, per-run checks, limits and gates remain unchanged; the UTC anchor was refreshed. After the user requested continuation, existing external API/harness changes were preserved as the current baseline. API, watcher, Spark and harness hashes match `frozen-sha256.json` before and after collection. This Spark task did not modify API/watcher/collector code. The warmup remained 512 requests per route plus 16 batch requests, outside timing.
 
-Collection `040e7b9817` measured three alternating V1/V2 pairs. Both releases used the same 6,000-row core fixture and 22,832 archived events across four historical days. Historical rows were declared by SHA-256 in the plan before collection. Strict verification checked all 48 artifact references. V1 was frozen at tag `v1.0.0`. V2 was measured from the working tree at `b0c2230746382de8dc2e0699a4b56cd856b6ab32`.
+| Gate | Strict exit | Verdict |
+| --- | ---: | --- |
+| Phase 7 | 0 | PASS |
+| Phase 8 | 0 | PASS |
+| Phase 9 | 0 | PASS |
+| Phase 10 | 0 | PASS |
+| Phase 11 | 2 | DEFERRED |
 
-| Gate | Strict comparator exit | Measured result | Release disposition |
-| --- | ---: | --- | --- |
-| Phase 7 | 0 | PASS | ACCEPTED |
-| Phase 8 | 1 | FAIL: ETL runtime only | ACCEPTED WITH WAIVER |
-| Phase 9 | 1 | FAIL: inherited ETL runtime only | ACCEPTED WITH WAIVER |
-| Phase 10 | 1 | FAIL: inherited ETL runtime only | ACCEPTED WITH WAIVER |
-| Phase 11 | 2 | DEFERRED: local RAM <8 GiB | OPTIONAL / DEFERRED |
+The extra **V2 ETL median ≤9.6 s stretch target is not an SRS release gate**. It remains unmet at 10.459823 s and does not block release acceptance: the unchanged NFR-8.1 gate requires ≥20% improvement against matched V1, and this cohort achieves 30.61%. No comparator formula, threshold or per-run check was changed.
 
-| Metric | Unit | V1 | V2 | Improvement | Gate |
-| --- | --- | ---: | ---: | ---: | --- |
-| Incremental ETL runtime | ms | 14,553.97 | 16,632.07 | -14.28% | WAIVED (strict FAIL) |
-| Small active data files | tệp | 20.00 | 9.00 | +55.00% | PASS |
-| Active data size | MiB | 1.34 | 0.79 | +40.96% | PASS |
-| Hot CDC p95 | ms | 1,657.00 | 621.00 | +62.52% | PASS |
-| Batch ingest p95 | ms | 556.42 | 17.68 | +96.82% | PASS |
-| API peak RAM | MiB | 398.70 | 313.60 | +21.34% | PASS |
-| Batch 100 throughput | event/s | 1,036.69 | 14,535.40 | +1302.10% | PASS |
-| Redis rebuild MTTR | ms | N/A | 6,048.40 | N/A | PASS |
+Phase 11 was not opted into and lacks matched streaming-50/100 evidence. Under **NFR-11.1 and §9**, local streaming must be DEFERRED when available RAM is below **8 GiB** or free space is not **>20 GB** on each relevant filesystem. The recorded final check had **9.02 GiB available RAM**; insufficient RAM is not claimed as the reason for this cohort's DEFERRED verdict. Optional Phase 11 deferral does not block the core release.
 
-Pre-push validation verified **180 distinct tests**: 45 Java, 20 CDC, 32 Spark, 12 DuckDB, 3 simulator, 12 ML, 44 harness and 12 streaming tests. The initial full invocation reached Phase 11 but its host Python lacked dependencies; those 12 tests then passed using the prepared Python environment and temporary real Redis. The new offline label-cutoff check passed in the 44-test harness rerun. Isolated chaos passed. Optional local Phase 11 broker and performance runs remained DEFERRED because available RAM was below 8 GiB. Pre-push output and check receipts are in `benchmarks/raw/iceberg-layout-2026-12-05/`; the earlier complete 178-test run remains in `regression-resumed.log`. The [strict comparator](../benchmarks/baselines/comparison.md) shows each gate and its original threshold.
+| V2 metric | Pair 1 | Pair 2 | Pair 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Single p95, ms | 5.843 | 5.105 | 7.087 | 5.843 |
+| Trending p95, ms | 2.980 | 2.174 | 3.350 | 2.980 |
+| User p95, ms | 3.170 | 1.899 | 3.536 | 3.170 |
+| Product p95, ms | 2.585 | 1.717 | 3.197 | 2.585 |
+| Batch p95, ms | 12.889 | 13.147 | 14.552 | 13.147 |
+| Batch-100, event/s | 10,897.349 | 10,746.424 | 16,533.132 | 10,897.349 |
+| API peak RAM, bytes | 358,298,419.000 | 361,339,290.000 | 358,717,850.000 | 358,717,850.000 |
+| V2 incremental ETL, ms | 9,939.876 | 10,537.541 | 10,459.823 | 10,459.823 |
+| Small active files | 8.000 | 8.000 | 8.000 | 8.000 |
+| Active bytes | 744,578.000 | 759,357.000 | 713,067.000 | 744,578.000 |
+| Recovery rate | 1.000 | 1.000 | 1.000 | 1.000 |
+| Hot CDC p95, ms | 618.000 | 618.000 | 620.000 | 618.000 |
+| ML ONNX p95, ms | 8.504 | 8.211 | 9.266 | 8.504 |
+| Search no-result rate | 0.038 | 0.038 | 0.038 | 0.038 |
+| Redis MTTR, ms | 5,989.501 | 6,037.197 | 6,056.064 | 6,037.197 |
+| V1 incremental ETL, ms | 14,561.967 | 15,128.170 | 15,073.244 | 15,073.244 |
+| ETL improvement, % | 31.741 | 30.345 | 30.607 | 30.607 |
 
-## Iceberg layout and compaction
+| Metric | V1 median | V2 median | Improvement |
+| --- | ---: | ---: | ---: |
+| Single p95, ms | 5.971 | 5.843 | +2.15% |
+| Trending p95, ms | 3.532 | 2.980 | +15.65% |
+| User p95, ms | 3.436 | 3.170 | +7.75% |
+| Product p95, ms | 3.293 | 2.585 | +21.50% |
+| Batch p95, ms | 157.546 | 13.147 | +91.66% |
+| Batch-100, event/s | 1,009.564 | 10,897.349 | +979.41% |
+| API peak RAM, bytes | 429,391,872.000 | 358,717,850.000 | +16.46% |
+| V2 incremental ETL, ms | 15,073.244 | 10,459.823 | +30.61% |
+| Small active files | 20.000 | 8.000 | +60.00% |
+| Active bytes | 1,405,853.000 | 744,578.000 | +47.04% |
+| Recovery rate | 0.000 | 1.000 | N/A |
+| Hot CDC p95, ms | 1,878.000 | 618.000 | +67.09% |
+| ML ONNX p95, ms | N/A | 8.504 | N/A |
+| Search no-result rate | 0.115 | 0.038 | +66.67% |
+| Redis MTTR, ms | N/A | 6,037.197 | N/A |
 
-New tables group event and feature dates by month, while the new writer still supports existing daily tables. Existing tables are not migrated in place. Gold partition replacement preserves rows outside the affected key scope. Silver keeps the Bronze URI, record offset and contract version, and derives per-record hashes from the SHA-verified archive when resolving conflicts or replay. Bronze archives and their contracts must be retained for the lifetime of the snapshots that reference them. Use the Parquet rollback path for clients tied to the previous Silver layout. Reconciliation checks exact values and multiplicity before publication and uses Spark for larger inputs.
+The unchanged strict comparator checks each required per-run rule; medians do not override failures. See [all comparator checks](../benchmarks/baselines/comparison.md).
 
-| V2 run | Small active files before → after | Active bytes before → after | Files rewritten |
+## Silver/Gold execution changes
+
+Diagnostic alternatives were kept outside the release source. Reconstructing Gold from bounded Counters passed 12 tests but slowed the three-run private median from 9,726.56 ms to 10,780.29 ms. Cache/constraint, row-reader, expression-codegen and single-action reconciliation probes did not establish a useful gain and were discarded. These profiles are not release benchmark runs; see `benchmarks/raw/silver-gold-resume-2026-12-07/diagnostic-profiles.json`.
+
+
+Batches ≤50,000 raw rows temporarily disable AQE and dynamic partition pruning and use one SQL shuffle partition; finally restores all three settings. Small writes use Iceberg counts metadata. Gold keeps coalesce(1) writes and MEMORY_ONLY window caches shared by user/product aggregations; the global shared-slice experiment was discarded because it did not improve repeatable timing.
+
+Exact bounded Counter reconciliation supplies Silver append dates and Gold counts/distinct-key checks/date sets, avoiding repeated Spark actions. Full committed-row parity is retained, including all Decimal(18,2) values, nulls and multiplicities; larger/nested data retains distributed verification. Snapshot row/file totals are used only when explicit metadata proves zero delete files; small-file counts additionally require total active bytes below the small-file threshold. Otherwise the original data/metadata scan runs. The validated Iceberg millisecond lag expression now resides directly in normalization, removing duplicate projections; Parquet behavior is unchanged. Bronze SHA verification and stored-contract hash recomputation on conflict/replay remain intact.
+
+| Stage | Before b786773fde, median ms | Current cohort, median ms |
+| --- | ---: | ---: |
+| silver | 3,775.657 | 3,399.193 |
+| gold | 4,533.620 | 4,680.984 |
+| metrics | 260.152 | 27.661 |
+| Incremental wall time | 10,898.948 | 10,459.823 |
+
+## Run-3 API latency diagnosis and fix
+
+Original collection `1cc7d3912d` had only 16 pre-window ingestion requests (one duplicate), not the persistent warmup burst present in the later working tree. Run-3 medians stayed near 1–5 ms while all four tails rose to 54–73 ms. During the online collection, Prometheus recorded 12,926 ms of JIT compiler CPU. Read-only cgroup sampling recorded throttling in 45/119 periods and 10,774,975 throttled microseconds across threads, versus 4,059,472–6,195,979 in the earlier runs. The API quota was two CPUs per 100 ms period. JIT competition within that quota is the supported cause of the correlated tails; these counters do not represent one continuous wall-clock pause. Original summaries omitted maxima and request timing, so exact per-request attribution cannot be reconstructed.
+
+The previous collector already drained the initial warm CDC events and synchronously tore projects down; mixed online measurement preceded the separate batch-100 profile. There is no evidence of a prior teardown or batch-100 job overlapping that window.
+
+The shared collector now requires zero known-event backlog in both sinks, three consecutive I/O quiet seconds, and three JVM quiet samples (≤20 ms compiler CPU and ≤0.25 CPU cores per sample). It issues 512 requests per online route plus 16 batch requests through persistent connections, outside timing; the four online routes retain 958 timed samples each. Barriers apply before warmup, mixed and the separate batch profile. Evidence includes `http-warmup.json`, `steady-state-*.json`, GC logs and p50/p95/p99/max summaries. An attempted full JSON sample exporter saturated the unchanged k6 256 MiB limit and timed out; that diagnostic attempt is preserved separately and contributed no release runs. The exporter was removed before collecting the entire measured cohort.
+
+V2 uses G1, `MaxGCPauseMillis=10`, a 128–384 MiB heap, two compiler threads and explicit `ActiveProcessorCount=2`. Mongo's existing 8–50 connection pool and enabled Redis are pinged before startup completes; asynchronous bounded console logging retains every structured trace. No V1 source or JVM flags changed.
+
+## Opt-in Bronze watcher
+
+`make watch-bronze` runs `scripts/bronze_watcher.py`: poll every 60 seconds, launch Spark at 32 MiB unprocessed bytes or 30-minute oldest-file age, share a non-blocking `fcntl.flock` with manual `flock`/offline-pipeline callers, and skip an existing Compose Spark container. It never starts with `make up` or a Compose profile. Successful real runs acknowledge only unchanged prelaunch fingerprints whose SHA-256 matches the published Iceberg checkpoint; watermark races, scoped dates and arrivals during Spark remain pending. State writes are atomic and runtime-local. `--once --dry-run` uses separate simulation state and never invokes Docker. Eleven CLI tests verify thresholds, persistence, contention, failures and committed checkpoint handling. See [operations](OPERATIONS.md#opt-in-local-bronze-automation).
+
+## Historical Spark optimization and stage profile
+
+Short local batches use driver/executor C1 compilation, a 768 MiB driver heap, two shuffle partitions and disabled whole-stage generation. The image builds a Java 17 AppCDS archive from 16 generic synthetic events, independently of the benchmark corpus. Each measured run still launches a fresh Docker container and JVM. The archived content is Java class metadata, not precomputed fixture results. See [Java 17 CDS](https://docs.oracle.com/en/java/javase/17/vm/class-data-sharing.html).
+
+The final image preserves all 258 audited JDK/Spark/Iceberg file hashes from the original image. AppCDS uses automatic fallback and stderr logging; a corrupt-archive fallback was verified to preserve JSON stdout and the computed result. Rebuild the image and remeasure after JDK/Spark changes. Heap, parallelism and code generation should be reassessed for sustained large workloads.
+
+Typed private staging removes the nested JSON-string parse while preserving canonical ordering, DECIMAL(18,2), content digests and immutable Bronze SHA verification. Conflict-free Silver appends reconcile all rows added between pinned snapshots; conflict/replay retains stored-contract hydration and replay forces MERGE. Gold caches the needed windows, reuses its exact bounded Counter for dates/partitions, and retains distributed fallback, full multiplicity checks, unrelated monthly rows and daily-table compatibility. Inclusive UTC anchor tests cover 129 combinations.
+
+The following is a diagnostic V2 before/after comparison on the same full fixture, separate from the release-pair medians above. The after column is the representative median of three cold final-image runs.
+
+| Diagnostic V2 stage | Before ms | After ms |
+| --- | ---: | ---: |
+| Container/imports/other | 598.49 | 645.53 |
+| JVM and SparkSession startup | 1,935.96 | 870.02 |
+| Bronze SHA/contract validation | 402.56 | 367.19 |
+| Silver, catalog and exact reconciliation | 6,084.45 | 3,745.59 |
+| Gold recomputation and exact reconciliation | 6,856.61 | 4,314.30 |
+| Active-file metadata metrics | 258.98 | 272.31 |
+| generation.json publication | 14.09 | 12.70 |
+| Spark shutdown | 449.30 | 252.66 |
+| Total container wall time | 16,600.44 | 10,480.30 |
+
+Catalog startup is included in the Silver total; the final representative catalog substage measured 222.44 ms. Compaction runs separately outside the unchanged incremental timer; the final-image diagnostic compaction took 5,828.36 ms.
+
+## File layout and compaction
+
+| V2 run | Active small files before → after | Active bytes before → after | Rewritten files |
 | --- | --- | --- | ---: |
-| 1 | 15 → 9 | 1,040,053 → 831,650 | 7 |
-| 2 | 15 → 9 | 1,040,046 → 830,112 | 7 |
-| 3 | 15 → 9 | 1,040,053 → 829,303 | 7 |
+| 1 | 15 → 8 | 1,025,355 → 744,578 | 8 |
+| 2 | 15 → 8 | 1,025,353 → 759,357 | 8 |
+| 3 | 15 → 8 | 1,025,352 → 713,067 | 8 |
 
-The earlier one-day collection `9db5fb86f8` remains under `benchmarks/raw/9db5fb86f8/`. Its baseline JSON, comparator report and hashes are backed up under `benchmarks/raw/iceberg-layout-2026-12-05/` as `one-day-*`. Each collection compares V1 and V2 on its own matched fixture.
+New tables group dates by month; existing daily tables remain supported and are not migrated in place. Bronze URI, byte offset and normalization contract version remain available for fail-closed hash reconstruction. Exact reconciliation runs before publication; snapshots and rollback points are retained. Active data and total retained lake storage are reported separately in the comparator.
 
-## Evidence
+## Regression and evidence
+
+Full `make test`: **208/208 PASS** (49 Java, 23 CDC, 48 Spark, 12 DuckDB, 3 simulator, 12 ML and 61 harness). Separate `pytest -o cache_dir=/tmp/pytest_cache benchmarks/tests`: **61/61 PASS**. Zero failures and zero pytest cache warnings. Three existing ML dependency warnings remain. Graphify updated successfully; remote CI and Phase 11 load tests were not run.
+
+Final pre-merge review added five regression cases and fixed two reliability issues: optional Mongo/Redis warmup failures no longer terminate startup, and CDC accumulation has a 25 ms budget (subject to one in-flight poll), runtime bound and stop checks so a steady trickle cannot wait for 250 records. Both defects were reproduced by failing tests before the fixes and independently reviewed again. The original cohort regression was 203/203; the final source passed the fresh 208/208 run above. Benchmark timings and all 48 artifacts remain from `dd7374ab0d`, collected before these two fixes; performance was not remeasured. Fresh regression, red/green and strict receipts are under `benchmarks/raw/final-merge-verified-2026-12-07/` and `benchmarks/raw/final-merge-2026-12-07/`.
 
 | File | SHA-256 |
 | --- | --- |
-| `v1.json` | `0bcbd035648f14b9e99399ef7f7d1da28d93e691f3befd4d70a559d9cda7afbe` |
-| `v2.json` | `48def9ddaef8a3b285b6b5d507a91d4a6300f622b2b0a291e6a3e02f45689170` |
-| `comparison.md` | `a07269cfe97983ba0e9153e867e8683238ba0148712b64db88aff21f6efb526c` |
-| `regression-resumed.log` | `f2f8fcc85d622163e6cffc0a270611001c4271cfcbe639c45cdb88d2fe73dbf1` |
+| v1.json | 912672269c6f35730a4c6ae45e587a6a9229cbb33ed151bfaf56900c208070ab |
+| v2.json | 69e9a7cabec097de992184f303650cf56846207a58dde89fbbb70185431d6b62 |
+| comparison.md | c2992dff6004a0bbc4d5feab8412f1b852c703b0e75a246078f478283aa02703 |
 
-Raw artifacts and the workload plan are under `benchmarks/raw/040e7b9817/`. The source patch, comparator receipts and regression log are in `benchmarks/raw/iceberg-layout-2026-12-05/`.
-
-The release pair can be collected with `bash benchmarks/collect_baseline.sh --release paired --suite core --phase 10 --runs 3` plus a fresh fixture, the verified model bundle and an output directory. The collector validates each artifact before saving the pair. The strict comparator uses the published raw artifacts.
-
-## Chaos results
-
-Hot CDC p95 measured 621 / 625 / 617 ms in the three V2 runs. Paired Redis rebuild MTTR measured 6.05 / 6.08 / 5.69 s. Integrity results are in the generated Phase 10 comparator. The earlier standalone 6.01 s chaos run remains historical.
+Raw collection: `benchmarks/raw/dd7374ab0d/`. Regression, frozen source catalog, host pressure and strict receipts: `benchmarks/raw/silver-gold-resume-2026-12-07/`. Earlier complete and aborted cohorts remain separate; no runs were combined. Historical optimization/review evidence is under `benchmarks/raw/silver-gold-2026-12-07/` and `benchmarks/raw/run3-fix-2026-12-07/`.
 
 ## Requirement-by-requirement implementation audit
 
@@ -90,26 +168,8 @@ Paths below are repository-relative. “Covered” means implementation and corr
 | FR-11.2 | Worker and Lua projection, Redis projection tests | Inclusive 3600s window, weights, dedup, min watermark/idleness, late lane; smoke/integration PASS. 50/100 VU load evidence unavailable. |
 | FR-11.3 | API exact trending controller/service and Lua query | Default approximate behavior, exact cutoff/503/tie-break/window tests; smoke PASS. |
 
-NFR disposition: NFR-7.1/7.2 pass in the final paired measurement. NFR-8.1 runtime fails quantitatively and is WAIVED only for this v2.0.0 fixture/collection; its file and byte gates pass. NFR-8.2 passes with 10/10 eligible recoveries in each final V2 run. NFR-9.1/9.2 pass with measured HTTP score/model/PIT/search evidence. NFR-10.1 passes hot CDC lag and loss/DLQ checks; NFR-10.2 passes all three chaos runs. NFR-11.1 defers correctly for local RAM; NFR-11.2 performance remains unmeasured. No threshold was relaxed.
+NFR disposition: All required strict Phase 7–10 core release gates PASS; the release is READY FOR v2.0.0 under the SRS. The ≤9.6 s ETL stretch target remains unmet and is reported separately from acceptance. Phase 11 remains optional and DEFERRED; no streaming performance or remote CI claim is made.
 
+## Resource safety and publication
 
-
-## Hygiene, resource safety and validation
-
-`.gitignore` excludes `.v2_runner/`, `.codex/`, `.agents/`, `benchmarks/raw/`, `benchmarks/evidence/`, `data/lake/` and `.env`. No new secret/model/JAR/raw evidence is staged. Runtime patches, tests, baseline JSON/report and documentation are the reviewable changes.
-
-Root disk remained above the 4608 MiB guardrail and finished with 41G free. The harness cleaned its temporary containers, named volumes and source copies. Existing services were left alone.
-
-Validation: full local regression and collector-only retest, isolated chaos, strict artifact checks and schema validation, Phase 11 exit 2, Bash/Python syntax, Markdown paths/anchors, all-profile Compose configuration and disk/resource checks. Quantitative Phase 8 runtime failure remains explicit under the approved waiver.
-
-## GitHub Actions verification
-
-Checked on 2026-12-05: [Regression CI #18](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47513927088) completed successfully at `3f778316d3881ec27e9c6b5f33aa2ce4e6c08b5b` (pull request event). All five jobs passed: Harness and configuration, Regression / online, Regression / lake, Regression / ml, and Compose and regression suites. The corresponding [push run #17](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47510127082) also passed.
-
-The online job log confirms 12 Phase 11 unit/schema tests and `Phase 11 integration smoke PASS`; the CI runner passed disk/RAM preflight and actually ran the broker smoke. This is distinct from the locally DEFERRED Phase 11 performance benchmark and does not prove NFR-11.2 load targets. Local HEAD `b0c2230` uses `[skip ci]` and has no push run. Neither successful run covers the uncommitted Iceberg/CDC changes, new baseline files or this waiver documentation.
-
-## Follow-up and publication
-
-The approved waiver removes the measured ETL acceptance blocker for v2.0.0 only. The commit containing the reviewed working tree must pass CI before publication. Commit and push were authorized on 2026-12-05; no release tag is part of that authorization. Keep the original strict FAIL and evidence hashes when preparing release notes.
-
-For v2.1.0, measure cold-start and stage costs separately, evaluate C1-only JIT for short-lived Spark jobs, and benchmark the existing conflict-free append path at larger volumes. Preserve the verified file/byte gains, exact money values, snapshot reconciliation and replay. Production amortization and the proposed JVM speedup remain hypotheses until measured.
+Heavy tests and benchmark jobs ran sequentially, with no Bronze watcher observed. The root filesystem stayed above 4.5 GB free. The current cohort cleans its isolated temporary projects/volumes; pre-existing resources are preserved. Automated approval rejected cleanup of the older phase10-677937eacb85 project because ownership/completion was not proven, so it was left untouched. No docker prune or Docker-root edit was performed. Subsequent integration is local only; no new tag or push is part of this work. Phase 11 remains DEFERRED because matched streaming-50/100 evidence is absent. Available RAM at the final check was 9.02 GiB; no Phase 11 load run was requested or performed. No new release was published by this work; the existing GitHub v2.0.0 tag remains at `1558077`.

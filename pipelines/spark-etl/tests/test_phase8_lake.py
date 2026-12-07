@@ -21,6 +21,22 @@ TABLE = f"{NAMESPACE}.events"
 FUNNEL = f"{NAMESPACE}.conversion_funnel_daily"
 
 
+def test_utc_day_extrema_match_exact_inclusive_rolling_windows():
+    from itertools import combinations
+    from types import SimpleNamespace
+    from etl.iceberg_lake import DAY_MS, _impacted_days
+    points = [-DAY_MS - 1, -DAY_MS, -1, 0, 1, DAY_MS - 1, DAY_MS, DAY_MS + 1, 8 * DAY_MS]
+    anchors = {str(ms): (ms, None) for point in points for ms in (point - 1, point, point + 1, point + DAY_MS)}
+    for count in (1, 2, 3):
+        for events in combinations(points, count):
+            groups = {}
+            for timestamp in events:
+                groups.setdefault(timestamp // DAY_MS, []).append(timestamp)
+            touched = [SimpleNamespace(minimum=min(group), maximum=max(group)) for group in groups.values()]
+            expected = {key for key, (ms, _) in anchors.items() if any(ms - DAY_MS <= event <= ms for event in events)}
+            assert _impacted_days(anchors, touched) == expected
+
+
 def archive(lake, index, day, events):
     batches = json.loads(index.read_text()) if index.exists() else []
     seq = len(batches) + 1
@@ -184,7 +200,11 @@ def test_dlq_replay_twice_recovers_eligible_rows_once(tmp_path):
     preview, code = run_replay(config, "1.0", 20, False, None)
     assert code == 0 and preview["eligible_replay_rows"] == 10 and preview["recovered_rows"] == 0
     assert generation(root) == first
-    execution, code = run_replay(config, "1.0", 20, True, spark_for)
+    from unittest.mock import patch
+    from etl.iceberg_lake import _merge
+    with patch("etl.iceberg_lake._merge", wraps=_merge) as merged:
+        execution, code = run_replay(config, "1.0", 20, True, spark_for)
+    assert any(call.args[1] == "events" for call in merged.call_args_list)
     assert code == 0 and execution["recovery_rate"] >= .9
     assert execution["recovered_rows"] == 10
     second = generation(root)
@@ -209,10 +229,14 @@ def test_reconciliation_preserves_decimal_nulls_and_duplicate_multiplicity(tmp_p
     try:
         schema = 'id string, amount decimal(18,2)'
         expected = spark.createDataFrame([('x', Decimal('9999999999999999.99')), ('y', None)], schema)
-        _same_rows(expected, expected)
+        verified = _same_rows(expected, expected)
+        assert sum(verified.values()) == 2 and ('x', Decimal('9999999999999999.99')) in verified
         with pytest.raises(InputError, match='reconciliation'):
             _same_rows(expected.unionByName(expected), expected)
         with pytest.raises(InputError, match='reconciliation'):
             _same_rows(spark.createDataFrame([('x', Decimal('9999999999999999.98')), ('y', None)], schema), expected)
+        with pytest.raises(InputError, match='reconciliation'):
+            _same_rows(spark.createDataFrame([('x', Decimal('9007199254740993.00'))], schema),
+                       spark.createDataFrame([('x', 9007199254740992.0)], 'id string, amount double'))
     finally:
         spark.stop()

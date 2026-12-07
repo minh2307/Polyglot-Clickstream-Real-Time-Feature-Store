@@ -2,10 +2,12 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+import http.client
 from itertools import chain
 import json
 import math
@@ -21,6 +23,7 @@ import tempfile
 import threading
 import time
 from urllib.error import URLError
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
@@ -300,6 +303,52 @@ def wait_for(callback, seconds, label):
     raise RuntimeError(f"Timed out waiting for {label}")
 
 
+def host_io():
+    pressure = Path('/proc/pressure/io').read_text().splitlines()[0]
+    total = int(re.search(r'total=(\d+)', pressure)[1])
+    blocked = int(re.search(r'(?m)^procs_blocked (\d+)', Path('/proc/stat').read_text())[1])
+    return total, blocked
+
+
+def wait_for_quiet_io(seconds=60, quiet_seconds=3):
+    """Require consecutive low-stall seconds; never discard a timed latency sample."""
+    previous, _ = host_io()
+    quiet, samples = 0, []
+    for _ in range(seconds):
+        time.sleep(1)
+        current, blocked = host_io()
+        stalled_us = current - previous
+        quiet = quiet + 1 if 0 <= stalled_us <= 5000 and blocked == 0 else 0
+        samples.append(dict(at=now(), io_stall_us=stalled_us, blocked=blocked, quiet_seconds=quiet))
+        if quiet >= quiet_seconds:
+            return samples
+        previous = current
+    raise RuntimeError('Timed out waiting for host I/O to settle')
+
+
+def wait_for_quiet_jvm(read_metrics, seconds=60, quiet_seconds=3):
+    def counters():
+        metrics = read_metrics().decode()
+        values = [float(re.search(r'(?m)^' + name + r'(?:\{[^\n]*\})? ([0-9.E+]+)$', metrics)[1])
+                  for name in ('jvm_compilation_time_ms_total', 'process_cpu_time_ns_total')]
+        return (*values, time.monotonic())
+
+    compilation, cpu, stamp = counters()
+    quiet, samples = 0, []
+    for _ in range(seconds):
+        time.sleep(1)
+        next_compilation, next_cpu, next_stamp = counters()
+        elapsed = next_stamp - stamp
+        compile_ms = next_compilation - compilation
+        cpu_cores = (next_cpu - cpu) / 1e9 / elapsed
+        quiet = quiet + 1 if 0 <= compile_ms <= 20 and 0 <= cpu_cores <= .25 else 0
+        samples.append(dict(at=now(), compilation_ms=compile_ms, cpu_cores=cpu_cores, quiet_seconds=quiet))
+        if quiet >= quiet_seconds:
+            return samples
+        compilation, cpu, stamp = next_compilation, next_cpu, next_stamp
+    raise RuntimeError('Timed out waiting for JVM compilation/CPU to settle')
+
+
 def metrics_from_k6(raw, deliveries, wall, artifact):
     metrics = raw["metrics"]
     count = Counter(item["route"] for item in deliveries)
@@ -336,7 +385,7 @@ class Collection:
         self.jar = source / "services/ingestion-serving-api/target/benchmark.jar"
         self.env = dict(os.environ, BENCH_SOURCE=str(source), BENCH_LAKE=str(self.lake), BENCH_DB=self.db,
                         BENCH_JAR=str(self.jar), BENCH_JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC" if release == "v1"
-                        else "-Xms128m -Xmx384m -XX:+UseG1GC",
+                        else "-Xms160m -Xmx384m -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:CICompilerCount=2 -XX:ActiveProcessorCount=2",
                         BENCH_LAKE_OWNER=f"{os.getuid()}:{os.getgid()}",
                         BENCH_API_IMAGE=images["api"], BENCH_CDC_IMAGE=images["cdc"],
                         BENCH_MONGO_IMAGE=images["mongodb"], BENCH_REDIS_IMAGE=images["redis"])
@@ -367,6 +416,80 @@ class Collection:
         with urlopen(req, timeout=5) as resp:
             require(resp.status == status, f"Unexpected HTTP {resp.status} for {path}")
             return resp.read()
+
+    def steady_state(self, expected, profile):
+        samples = []
+
+        def drained():
+            cold = self.bronze_records().keys()
+            hot = self.hot_times(expected).keys()
+            backlog = dict(cold=len(expected - cold), hot=len(expected - hot))
+            samples.append(dict(at=now(), backlog=backlog))
+            return not any(backlog.values())
+
+        wait_for(drained, 55, 'zero Hot/Cold CDC backlog before ' + profile)
+        io = wait_for_quiet_io()
+        jvm = wait_for_quiet_jvm(lambda: self.http('/actuator/prometheus'))
+        write(self.evidence / f'steady-state-{profile}.json',
+              dict(ready_at=now(), backlog=samples[-1]['backlog'], drain_samples=samples, io_samples=io, jvm_samples=jvm))
+
+    def warmup_http_burst(self, plan, *, workers=8, rounds_per_worker=64, batch_workers=2, batch_rounds=8):
+        """Pre-warm JVM C2 JIT, Tomcat virtual threads, and Mongo/Redis pools via persistent keep-alive."""
+        warmup_started = now()
+        parsed = urlparse(self.api)
+        host, port = parsed.hostname, parsed.port or 80
+        anchor = plan["anchor"]
+        users = plan["users"]
+        products = plan["products"]
+        warm_events = plan["warm"]
+        warm_payloads = [encoded(event) for event in warm_events]
+        batch_payload = encoded({"events": warm_events[:min(50, len(warm_events))]})
+        trending_path = "/api/v1/trending/products?limit=10" + ("&precision=exact" if self.exact else "")
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+
+        def run_mixed(worker_id):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                for step in range(rounds_per_worker):
+                    idx = worker_id * rounds_per_worker + step
+                    conn.request("POST", "/api/v1/events", body=warm_payloads[idx % len(warm_payloads)], headers=headers)
+                    resp = conn.getresponse()
+                    resp.read()
+                    require(resp.status == 200, f"Unexpected HTTP {resp.status} during single-ingest warmup")
+                    for path in (
+                        trending_path,
+                        f"/api/v1/features/users/{quote(users[idx % len(users)], safe='')}?as_of={anchor}",
+                        f"/api/v1/features/products/{quote(products[idx % len(products)], safe='')}?as_of={anchor}",
+                    ):
+                        conn.request("GET", path, headers={"Connection": "keep-alive"})
+                        get_resp = conn.getresponse()
+                        get_resp.read()
+                        require(get_resp.status == 200, f"Unexpected HTTP {get_resp.status} during GET warmup {path}")
+            finally:
+                conn.close()
+
+        def run_batch(_worker_id):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                for _ in range(batch_rounds):
+                    conn.request("POST", "/api/v1/events/batch", body=batch_payload, headers=headers)
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read())
+                    require(resp.status == 202 and body.get("accepted_count") == 0,
+                            f"Unexpected batch warmup response {resp.status}")
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=workers + batch_workers) as pool:
+            futures = [pool.submit(run_mixed, w) for w in range(workers)]
+            futures.extend(pool.submit(run_batch, b) for b in range(batch_workers))
+            for future in futures:
+                future.result()
+        return dict(
+            started_at=warmup_started, finished_at=now(), workers=workers,
+            requests_per_online_route=workers * rounds_per_worker,
+            batch_requests=batch_workers * batch_rounds,
+            persistent_connections=True, measured=False)
 
     def sample(self, containers):
         deadline = time.monotonic()
@@ -399,7 +522,7 @@ class Collection:
                 "-v", f"{directory}:/out", "-e", f"PROFILE={profile}",
                 "-e", f"EXACT_TRENDING={int(bool(self.exact))}", self.images["k6"],
                 "run", "--quiet", "--log-format", "raw", "--console-output", "/out/requests.jsonl",
-                "--summary-trend-stats", "med,p(95),p(99)", "--summary-export", "/out/summary.json", "/scripts/core.js")
+                "--summary-trend-stats", "med,p(95),p(99),max", "--summary-export", "/out/summary.json", "/scripts/core.js")
         start = time.monotonic()
         result = shell(*args, timeout=105, ok=tuple(range(256)))
         wall = time.monotonic() - start
@@ -455,8 +578,9 @@ class Collection:
         image = self.images[kind]
         cpu, ram = LIMITS[kind]
         lake = str(self.lake) + ":/data/lake" + ("" if spark else ":ro")
-        options = ("-e", "SPARK_DRIVER_MEMORY=1280m", "-e", "SPARK_MASTER=local[4]",
-                   "-e", "SPARK_SHUFFLE_PARTITIONS=8") if spark else ("-e", "DUCKDB_MEMORY_LIMIT=768MB",
+        options = ("-e", f"SPARK_DRIVER_MEMORY={'768m' if self.release == 'v2' else '1280m'}",
+                   "-e", "SPARK_MASTER=local[4]",
+                   "-e", f"SPARK_SHUFFLE_PARTITIONS={'2' if self.release == 'v2' else '8'}") if spark else ("-e", "DUCKDB_MEMORY_LIMIT=768MB",
                                                                      "-e", "DUCKDB_THREADS=4")
         if self.iceberg:
             args = ("--storage", "iceberg", *args)
@@ -586,7 +710,13 @@ class Collection:
             self.http("/api/v1/trending/products" + ("?precision=exact" if self.exact else ""))
             self.http(f"/api/v1/features/users/{plan['users'][0]}?as_of={anchor}")
             self.http(f"/api/v1/features/products/{plan['products'][0]}?as_of={anchor}")
+        self.steady_state(warm_ids, "before-warmup")
+        warmup_report = self.warmup_http_burst(plan)
+        write(self.evidence / 'http-warmup.json', warmup_report)
+        wait_for(lambda: len(self.bronze_records()) == len(warm_ids)
+                 and warm_ids <= self.hot_times(warm_ids).keys(), 15, "pre-measurement CDC settle")
         time.sleep(plan["warmup_seconds"])
+        self.steady_state(warm_ids, "mixed")
         (self.evidence / "prometheus-before.txt").write_bytes(self.http("/actuator/prometheus"))
         roles = (*ROLES, *streaming.ROLE_LIMITS) if self.exact else ROLES
         containers = {role: self.call("ps", "-q", role) for role in roles}
@@ -594,6 +724,8 @@ class Collection:
         monitor.start()
         try:
             mixed, mixed_ids = self.k6(plan, f"streaming-{self.tier}" if self.tier else "mixed")
+            if not self.tier:
+                self.steady_state(warm_ids | mixed_ids, "slo")
             batch, batch_ids = self.k6(plan, "slo") if not self.tier else (None, set())
         finally:
             self.stop_sampling.set()
