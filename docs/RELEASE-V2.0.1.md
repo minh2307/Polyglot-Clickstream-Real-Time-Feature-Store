@@ -1,6 +1,6 @@
 # v2.0.1 — Release notes
 
-Runtime source: [`7e540d0`](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/commit/7e540d03b04fcb3a6af05315c557d833c10f2743) on `main`. The release commit adds these notes to that runtime tree; the exact release/tag commit and its post-notes CI run are recorded in the GitHub Release. This follow-up adds small-batch lakehouse optimizations, opt-in Bronze watching and ingestion reliability fixes while retaining the public API and data contracts.
+Runtime source: [`7e540d0`](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/commit/7e540d03b04fcb3a6af05315c557d833c10f2743) on `main`. The release commits add these notes and a smoke-test readiness retry guard to the unchanged production runtime; the exact release/tag commit and its post-notes CI run are recorded in the GitHub Release. This follow-up adds small-batch lakehouse optimizations, opt-in Bronze watching and ingestion reliability fixes while retaining the public API and data contracts.
 
 ## Changes since v2.0.0
 
@@ -8,15 +8,17 @@ Runtime source: [`7e540d0`](https://github.com/minh2307/Polyglot-Clickstream-Rea
 - **API:** bounded connection warmup, Mongo connection pooling and asynchronous structured logging reduce cold-path overhead. Warmup failures are best-effort per backend: unavailable Redis no longer terminates API startup through the warmup runner. Health checks and request error handling remain authoritative.
 - **CDC:** a 25 ms accumulation budget, runtime deadline and stop checks prevent a steady stream from waiting for all 250 records before delivery. The budget is subject to one in-flight cursor poll; it is not an end-to-end latency guarantee. Existing Redis Lua deduplication and checkpoint ordering remain intact.
 - **Bronze watcher:** explicit `make watch-bronze` opt-in, polling every 60 seconds and triggering at 32 MiB unprocessed input or 30-minute oldest-file age. A shared non-blocking lock prevents overlapping Spark runs. Successful runs acknowledge only unchanged files whose SHA-256 matches the published checkpoint. It runs in the foreground, starts no scheduler and never launches with `make up`.
-- **Validation and docs:** five new regression cases cover warmup outages and CDC trickle/stop/missing-document handling. Benchmark warmup uses persistent connections and steady-state barriers outside timing. The README now presents architecture, measured results, quickstart and documentation links concisely.
+- **Validation and docs:** five regression cases cover warmup outages and CDC trickle/stop/missing-document handling. An additional smoke regression covers a startup TCP reset: readiness now retries `ConnectionError` within the existing 60-second deadline, without changing HTTP/parity assertions or release gates. Benchmark warmup uses persistent connections and steady-state barriers outside timing. The README now presents architecture, measured results, quickstart and documentation links concisely.
 
 ## Verification
 
 - **Runtime CI: PASS** — [Regression CI #21](https://github.com/minh2307/Polyglot-Clickstream-Real-Time-Feature-Store/actions/runs/47841164729), **5/5 jobs successful and 220/220 tests passed** on runtime commit `7e540d0` (push to `main`, attempt 1).
 - **Release-commit gate:** the notes commit must pass its own CI before tagging; the final commit and CI link are recorded with the published GitHub Release.
 - **CI integration smoke:** Phase 11 integration smoke PASS; this does not establish the separate 50/100-VU performance targets.
-- **Local regression:** 208/208 tests passed: 49 Java, 23 CDC, 48 Spark, 12 DuckDB, 3 simulator, 12 ML and 61 benchmark harness tests. The separately requested pytest harness and post-merge harness each passed 61/61; no pytest cache warnings were recorded.
+- **Local regression:** 208/208 tests passed: 49 Java, 23 CDC, 48 Spark, 12 DuckDB, 3 simulator, 12 ML and 61 benchmark harness tests. The separately requested pytest harness and post-merge harness each passed 61/61; no pytest cache warnings were recorded. After the smoke-readiness guard was added, the complete harness passed 62/62 locally; the production runtime was unchanged.
 - **Local benchmark evidence:** all strict Phase 7–10 comparator gates PASS for cohort `dd7374ab0d`; 48/48 artifact references passed SHA-256 verification. These are local benchmark results, separate from CI regression and smoke checks.
+
+Runtime CI #21 test breakdown (before the additional smoke-readiness regression):
 
 | CI suite | Tests passed |
 | --- | ---: |

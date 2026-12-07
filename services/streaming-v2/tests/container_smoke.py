@@ -36,7 +36,7 @@ def main(base, *compose):
             try:
                 if result := probe():
                     return result
-            except (URLError, subprocess.CalledProcessError) as error:
+            except (URLError, ConnectionError, subprocess.CalledProcessError) as error:
                 last_error = str(error)
             sleep(1)
         raise RuntimeError(f"Timed out waiting for {label}: {last_error}")
