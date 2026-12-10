@@ -53,6 +53,7 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class EventIngestionService {
+    private static final int MAX_BULK_WRITE_SIZE = 16;
 
     private final EventEnvelopeValidator envelopeValidator;
     private final MongoTemplate mongoTemplate;
@@ -108,95 +109,108 @@ public class EventIngestionService {
         long[] starts = new long[rawItems.size()];
         Map<String, Integer> candidates = new LinkedHashMap<>();
 
-        for (int i = 0; i < rawItems.size(); i++) {
-            JsonNode item = rawItems.get(i);
-            starts[i] = System.nanoTime();
-            try {
-                if (item == null || !item.isObject()) {
-                    throw new EventValidationException("VALIDATION_ERROR", "Batch item must be a JSON object");
-                }
-                EventEnvelopeRequest envelope = objectMapper.treeToValue(item, EventEnvelopeRequest.class);
-                EventDocument doc = envelopeValidator.validateAndBuildDocument(envelope);
-                documents[i] = doc;
-                candidates.putIfAbsent(doc.getEventId(), i);
-            } catch (EventValidationException ex) {
-                results[i] = new BatchItemResult(i, extractRawEventId(item),
-                        BatchItemStatus.REJECTED, ex.getErrorCode(), ex.getMessage());
-            } catch (JsonProcessingException | IllegalArgumentException ex) {
-                results[i] = new BatchItemResult(i, extractRawEventId(item),
-                        BatchItemStatus.REJECTED, "VALIDATION_ERROR", "Malformed event item");
-            }
-        }
-
-        if (!candidates.isEmpty()) {
-            List<Integer> requestIndices = new ArrayList<>(candidates.values());
-            List<EventDocument> inserts = requestIndices.stream().map(i -> documents[i]).toList();
-            Map<Integer, BulkWriteError> errors = new HashMap<>();
-            boolean confirmed;
-            try {
-                var result = mongoTemplate.bulkOps(BulkMode.UNORDERED, EventDocument.class)
-                        .insert(inserts).execute();
-                confirmed = result.wasAcknowledged() && result.getInsertedCount() == inserts.size();
-            } catch (RuntimeException ex) {
-                MongoBulkWriteException bulk = findBulkException(ex);
-                if (bulk != null) {
-                    bulk.getWriteErrors().forEach(error -> errors.put(error.getIndex(), error));
-                    var result = bulk.getWriteResult();
-                    confirmed = bulk.getWriteConcernError() == null && result.wasAcknowledged()
-                            && result.getInsertedCount() + errors.size() == inserts.size();
-                } else if (isTransientStorageFailure(ex) || ex instanceof MongoException) {
-                    confirmed = false;
-                } else if (ex instanceof DataIntegrityViolationException) {
-                    for (int i : requestIndices) {
-                        results[i] = storageResult(i, documents[i].getEventId(), BatchItemStatus.REJECTED);
-                    }
-                    confirmed = false;
-                } else {
-                    throw ex;
-                }
-            }
-            for (int index = 0; index < requestIndices.size(); index++) {
-                int i = requestIndices.get(index);
-                if (results[i] != null) {
-                    continue;
-                }
-                BulkWriteError error = errors.get(index);
-                BatchItemStatus status = confirmed ? BatchItemStatus.ACCEPTED : BatchItemStatus.RETRYABLE_ERROR;
-                if (error != null) {
-                    if (error.getCode() == 11000 && error.getMessage().contains("index: uq_events_event_id ")) {
-                        status = BatchItemStatus.DUPLICATE_IGNORED;
-                    } else if (error.getCode() == 50 || error.getCode() == 262
-                            || error.getCode() == 64 || error.getCode() == 91 || error.getCode() == 11600) {
-                        status = BatchItemStatus.RETRYABLE_ERROR;
-                    } else {
-                        status = BatchItemStatus.REJECTED;
-                    }
-                }
-                results[i] = storageResult(i, documents[i].getEventId(), status);
-            }
-        }
-
         int accepted = 0;
         int duplicate = 0;
         int rejected = 0;
         int retryable = 0;
-        for (int i = 0; i < results.length; i++) {
-            EventDocument doc = documents[i];
-            if (results[i] == null) {
-                BatchItemResult first = results[candidates.get(doc.getEventId())];
-                BatchItemStatus status = first.status() == BatchItemStatus.ACCEPTED
-                        ? BatchItemStatus.DUPLICATE_IGNORED : first.status();
-                results[i] = storageResult(i, doc.getEventId(), status);
+        boolean storageUnavailable = false;
+        // Bound validation, mapping and metrics work between Mongo I/O suspension points.
+        for (int start = 0; start < rawItems.size(); start += MAX_BULK_WRITE_SIZE) {
+            int end = Math.min(start + MAX_BULK_WRITE_SIZE, rawItems.size());
+            List<Integer> chunkIndices = new ArrayList<>(end - start);
+            for (int i = start; i < end; i++) {
+                JsonNode item = rawItems.get(i);
+                starts[i] = System.nanoTime();
+                try {
+                    if (item == null || !item.isObject()) {
+                        throw new EventValidationException("VALIDATION_ERROR", "Batch item must be a JSON object");
+                    }
+                    EventEnvelopeRequest envelope = objectMapper.treeToValue(item, EventEnvelopeRequest.class);
+                    EventDocument doc = envelopeValidator.validateAndBuildDocument(envelope);
+                    documents[i] = doc;
+                    if (candidates.putIfAbsent(doc.getEventId(), i) == null) {
+                        if (storageUnavailable) {
+                            results[i] = storageResult(i, doc.getEventId(), BatchItemStatus.RETRYABLE_ERROR);
+                        } else {
+                            chunkIndices.add(i);
+                        }
+                    }
+                } catch (EventValidationException ex) {
+                    results[i] = new BatchItemResult(i, extractRawEventId(item),
+                            BatchItemStatus.REJECTED, ex.getErrorCode(), ex.getMessage());
+                } catch (JsonProcessingException | IllegalArgumentException ex) {
+                    results[i] = new BatchItemResult(i, extractRawEventId(item),
+                            BatchItemStatus.REJECTED, "VALIDATION_ERROR", "Malformed event item");
+                }
             }
-            BatchItemStatus status = results[i].status();
-            switch (status) {
-                case ACCEPTED -> accepted++;
-                case DUPLICATE_IGNORED -> duplicate++;
-                case REJECTED -> rejected++;
-                case RETRYABLE_ERROR -> retryable++;
+
+            if (!chunkIndices.isEmpty()) {
+                List<EventDocument> inserts = chunkIndices.stream().map(i -> documents[i]).toList();
+                Map<Integer, BulkWriteError> errors = new HashMap<>();
+                boolean confirmed;
+                try {
+                    var result = mongoTemplate.bulkOps(BulkMode.UNORDERED, EventDocument.class)
+                            .insert(inserts).execute();
+                    confirmed = result.wasAcknowledged() && result.getInsertedCount() == inserts.size();
+                } catch (RuntimeException ex) {
+                    MongoBulkWriteException bulk = findBulkException(ex);
+                    if (bulk != null) {
+                        bulk.getWriteErrors().forEach(error -> errors.put(error.getIndex(), error));
+                        var result = bulk.getWriteResult();
+                        confirmed = bulk.getWriteConcernError() == null && result.wasAcknowledged()
+                                && result.getInsertedCount() + errors.size() == inserts.size();
+                    } else if (isTransientStorageFailure(ex) || ex instanceof MongoException) {
+                        confirmed = false;
+                    } else if (ex instanceof DataIntegrityViolationException) {
+                        for (int i : chunkIndices) {
+                            results[i] = storageResult(i, documents[i].getEventId(), BatchItemStatus.REJECTED);
+                        }
+                        confirmed = false;
+                    } else {
+                        throw ex;
+                    }
+                }
+                for (int index = 0; index < chunkIndices.size(); index++) {
+                    int i = chunkIndices.get(index);
+                    if (results[i] != null) {
+                        continue;
+                    }
+                    BulkWriteError error = errors.get(index);
+                    BatchItemStatus status = confirmed ? BatchItemStatus.ACCEPTED : BatchItemStatus.RETRYABLE_ERROR;
+                    if (error != null) {
+                        if (error.getCode() == 11000 && error.getMessage().contains("index: uq_events_event_id ")) {
+                            status = BatchItemStatus.DUPLICATE_IGNORED;
+                        } else if (error.getCode() == 50 || error.getCode() == 262
+                                || error.getCode() == 64 || error.getCode() == 91 || error.getCode() == 11600) {
+                            status = BatchItemStatus.RETRYABLE_ERROR;
+                        } else {
+                            status = BatchItemStatus.REJECTED;
+                        }
+                    }
+                    results[i] = storageResult(i, documents[i].getEventId(), status);
+                }
+                // Do not multiply an uncertain write timeout across the remaining chunks.
+                storageUnavailable = !confirmed;
             }
-            recordOutcome(doc == null ? "unknown" : doc.getEventType(),
-                    status.name().toLowerCase(Locale.ROOT), starts[i]);
+
+            for (int i = start; i < end; i++) {
+                EventDocument doc = documents[i];
+                if (results[i] == null) {
+                    BatchItemResult first = results[candidates.get(doc.getEventId())];
+                    BatchItemStatus status = first.status() == BatchItemStatus.ACCEPTED
+                            ? BatchItemStatus.DUPLICATE_IGNORED : first.status();
+                    results[i] = storageResult(i, doc.getEventId(), status);
+                }
+                BatchItemStatus status = results[i].status();
+                switch (status) {
+                    case ACCEPTED -> accepted++;
+                    case DUPLICATE_IGNORED -> duplicate++;
+                    case REJECTED -> rejected++;
+                    case RETRYABLE_ERROR -> retryable++;
+                }
+                recordOutcome(doc == null ? "unknown" : doc.getEventType(),
+                        status.name().toLowerCase(Locale.ROOT), starts[i]);
+            }
         }
         return new BatchIngestionResponse(rawItems.size(), accepted, duplicate, rejected, retryable,
                 Arrays.asList(results));

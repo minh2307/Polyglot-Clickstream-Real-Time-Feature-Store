@@ -32,7 +32,8 @@ public class EventIngestionController {
 
     @PostMapping
     @Operation(summary = "Ingest a single clickstream event")
-    public ResponseEntity<SingleIngestionResponse> ingestSingle(@Valid @RequestBody EventEnvelopeRequest request) {
+    public ResponseEntity<SingleIngestionResponse> ingestSingle(@RequestBody EventEnvelopeRequest request) {
+        // The service validates the envelope for HTTP and direct callers.
         SingleIngestionResponse response = ingestionService.ingestSingle(request);
         HttpStatus status = response.status() == SingleStatus.ACCEPTED ? HttpStatus.ACCEPTED : HttpStatus.OK;
         return ResponseEntity.status(status).body(response);

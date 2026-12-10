@@ -5,10 +5,16 @@ import com.clickstream.api.filter.IngestRateLimitFilter;
 import com.clickstream.api.service.CartAbandonWorker;
 import com.clickstream.api.service.OnlineFeatureService;
 import com.clickstream.api.dto.FeatureResponses.TrendingProductsResponse;
+import com.fasterxml.jackson.core.util.JsonRecyclerPools;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
@@ -38,6 +44,7 @@ class Phase7RuntimeIntegrationTest {
     @Autowired private StringRedisTemplate redis;
     @Autowired private MongoTemplate mongo;
     @Autowired private ApplicationContext context;
+    @Autowired private ObjectMapper objectMapper;
     @MockitoSpyBean private OnlineFeatureService online;
     @MockitoSpyBean private CartAbandonWorker worker;
 
@@ -50,6 +57,23 @@ class Phase7RuntimeIntegrationTest {
     @org.junit.jupiter.api.AfterAll
     static void cleanup() {
         TestMongoSchemaSupport.cleanup(uri, DB);
+    }
+
+    @Test
+    void reusesBoundedJsonBuffersAcrossVirtualThreadsWithExactDecimals() throws Exception {
+        assertThat(objectMapper.getFactory()._getRecyclerPool())
+                .isInstanceOf(JsonRecyclerPools.BoundedPool.class);
+        var amount = new BigDecimal("9999999999999999.99");
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var tasks = IntStream.range(0, 128)
+                    .<Callable<BigDecimal>>mapToObj(i -> () -> {
+                        var bytes = objectMapper.writeValueAsBytes(Map.of("amount", amount));
+                        return objectMapper.readTree(bytes).get("amount").decimalValue();
+                    }).toList();
+            for (var result : executor.invokeAll(tasks)) {
+                assertThat(result.get()).isEqualByComparingTo(amount);
+            }
+        }
     }
 
     @Test
